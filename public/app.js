@@ -639,7 +639,7 @@ function modelTag(info) {
   if (!info) return '';
   const name = info.model || '默认模型';
   const tip = `${MODEL_SRC[info.source] || ''}${info.version ? ` · ${info.cli} ${info.version}` : ''}`;
-  return `<span class="model-tag ${info.model ? '' : 'dim'}" title="${esc(tip)}">${esc(name)}${info.effort ? ` · ${esc(info.effort)}` : ''}</span>`;
+  return `<span class="model-tag ${info.model ? '' : 'dim'}" title="${esc(tip)}">${esc(name)}${info.effort ? ` · ${esc(info.effort)}` : ''}</span>${info.worker ? `<span class="model-tag worker" title="主模型负责拆解和审查，具体活交给这个模型的 worker 子 agent">子 agent · ${esc(info.worker)}</span>` : ''}`;
 }
 function statusText(st) {
   let t = st.status === 'idle' && st.mode === 'session' ? (st.listening ? '在线 · 等待消息' : '会话开着 · 未在监听') : STATUS_TEXT[st.status] || st.status;

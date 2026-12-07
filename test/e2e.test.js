@@ -73,7 +73,7 @@ before(async () => {
 });
 after(() => {
   procs.forEach((p) => p.kill());
-  fs.rmSync(tmp, { recursive: true, force: true });
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); // 子进程退出后才能删
 });
 
 test('parseMentions：中文名、最长匹配、@all', () => {
@@ -580,4 +580,47 @@ test('执行过程解析：Codex 会话记录 / exec --json', async () => {
       ['out', '退出码 0\na.txt'],
     ]
   );
+});
+
+test('Claude 常驻会话：干活中途被 @ 直接插进会话一起做；子 agent 后台任务先发进展再发结果；空闲退出后续接会话；进程意外退出会报错', async () => {
+  const { project, tok } = await newProject([{ name: 'Alice', type: 'claude', role: '开发' }]);
+  const user = await userClient(project.id);
+  const logf = path.join(tmp, 'fake-claude.log');
+  const spawns = () => (fs.existsSync(logf) ? fs.readFileSync(logf, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  start(['agent/connector.js', '--server', WSURL, '--project', project.id, '--agent', 'Alice', '--token', tok.Alice, '--workdir', path.join(tmp, 'wd-live'), '--bin', path.resolve('test/fake-claude.mjs'), '--keep-alive', '0.05', '--progress-interval', '0', '--usage-interval', '0'], { FAKE_CLAUDE_LOG: logf });
+  const alice = await waitFor(() => user.presence.find((a) => a.name === 'Alice' && a.online && a.info));
+  assert.equal(alice.info.worker, 'sonnet', '工位显示子 agent 模型');
+
+  // 任务A 还在跑时又来了任务B：直接插进同一个会话，一次回复里一起说
+  user.say('@Alice [慢:3] 任务A');
+  await waitFor(() => user.presence.find((a) => a.name === 'Alice' && a.status === 'working'));
+  await sleep(800);
+  user.say('@Alice 任务B');
+  const r1 = await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && /任务A/.test(m.text)), 10000);
+  assert.match(r1.text, /任务A、任务B/);
+  assert.equal(user.msgs.filter((m) => m.from === 'Alice').length, 1, '只回复一次');
+  assert.ok(user.acts.find((e) => e.agent === 'Alice' && /插进正在进行的会话/.test(e.text)));
+  const first = spawns()[0].argv;
+  assert.ok(first.includes('--input-format') && first.includes('--replay-user-messages'));
+  const agentsDef = JSON.parse(fs.readFileSync(first[first.indexOf('--agents') + 1], 'utf8'));
+  assert.equal(agentsDef.worker.model, 'sonnet');
+  await waitFor(() => user.presence.find((a) => a.name === 'Alice' && a.status === 'idle'));
+
+  // 空闲 3 秒后会话进程退出；下次 @ 用 --resume 接着同一个会话
+  await waitFor(() => spawns().some((x) => x.exit === 'normal'), 10000);
+  user.say('@Alice [后台:1] 任务C');
+  const prog = await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && m.meta?.kind === 'progress' && /后台跑着：任务C/.test(m.text)), 10000);
+  assert.deepEqual(prog.dispatch, []);
+  await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && !m.meta && /后台完成：任务C/.test(m.text)), 10000);
+  const second = spawns().filter((x) => x.argv)[1].argv;
+  assert.ok(second.includes('--resume'), '续接上次的会话');
+  assert.ok(user.acts.find((e) => e.agent === 'Alice' && e.text.startsWith('〔子agent〕')), '子 agent 的动作单独标出');
+
+  // 会话进程意外退出（内存不足被结束之类）：群里报错；再 @ 一次能接着干
+  user.say('@Alice [崩溃] 任务D');
+  await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && /意外退出/.test(m.text)), 10000);
+  await waitFor(() => user.presence.find((a) => a.name === 'Alice' && a.status === 'idle'));
+  user.say('@Alice 任务E');
+  await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && /收到：任务E/.test(m.text)), 10000);
+  user.ws.close();
 });

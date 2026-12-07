@@ -182,7 +182,7 @@ const ACTIVE_CMDS = new Set(['send', 'inbox', 'show', 'history', 'get', 'recall'
 function cleanInfo(i) {
   if (!i || typeof i !== 'object') return null;
   const str = (v, n = 60) => (v == null ? '' : String(v).slice(0, n));
-  return { cli: str(i.cli, 10), model: str(i.model), effort: str(i.effort, 20), source: str(i.source, 10), version: str(i.version, 30), ts: Date.now() };
+  return { cli: str(i.cli, 10), model: str(i.model), effort: str(i.effort, 20), source: str(i.source, 10), version: str(i.version, 30), worker: str(i.worker, 40), ts: Date.now() };
 }
 function connsOf(st, ...modes) {
   return [...st.conns].filter((ws) => modes.includes(ws.ctx.mode));

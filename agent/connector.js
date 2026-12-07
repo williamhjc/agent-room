@@ -7,8 +7,14 @@
 //   node agent/connector.js --server ws://HOST:8787/ws --project <ID> --agent <名称> --token <TOKEN> \
 //        [--workdir 路径] [--cli claude|codex] [--bin 可执行文件] [--permission 模式] [--yolo] \
 //        [--model 模型] [--extra "额外参数"] [--timeout 分钟，默认 720] [--limit-retry 分钟] [--usage-interval 分钟，默认 5，0 关闭] [--progress-interval 分钟，默认 20，0 关闭] [--history 条数]
+//        [--worker-model sonnet|off] [--keep-alive 分钟，默认 10] [--no-live]
+//
+// Claude：常驻会话（stream-json 输入），干活中途被 @ 时新消息直接插进正在执行的会话，不用排队；
+//         注册一个 worker 子 agent（默认 Sonnet），主模型负责拆解、审查，具体活交给它，省 token、可并行。
+// Codex：codex exec 不支持中途插话，仍然一条做完再做下一条（期间来的消息合并成下一轮）。
 // 连接信息也可以来自环境变量 AGENT_ROOM_* 或当前目录的 .agent-room.json（room init 生成）。
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,7 +68,13 @@ const cfg = {
   historyN: parseInt(args.history || env.AGENT_ROOM_HISTORY || '40', 10),
   noResume: !!args['no-resume'],
   dryRun: !!args['dry-run'], // 不调用 CLI，原样回显（用于联调）
+  // Claude 常驻会话：干活中途来的 @ 直接插进正在执行的会话（像在终端里一样）；空闲多少分钟后退出进程释放内存
+  live: !args['no-live'] && env.AGENT_ROOM_LIVE !== '0',
+  keepAliveMin: parseFloat(args['keep-alive'] ?? env.AGENT_ROOM_KEEP_ALIVE ?? '10'),
+  // Claude 的执行子 agent 用什么模型：主模型负责拆解和审查，具体活交给它（省 token）；off 关闭
+  workerModel: String(args['worker-model'] ?? env.AGENT_ROOM_WORKER_MODEL ?? 'sonnet').trim(),
 };
+if (/^(off|none|0|false)$/i.test(cfg.workerModel)) cfg.workerModel = '';
 if (!cfg.project || !cfg.agent || !cfg.token) {
   console.error('缺少参数：--project --agent --token 必填（也可用环境变量 AGENT_ROOM_PROJECT / AGENT_ROOM_AGENT / AGENT_ROOM_TOKEN）');
   process.exit(1);
@@ -100,8 +112,14 @@ let welcomedOnce = false;
 // 额度用完：state.limited = { until, guessed, reason, since, ids, notified }，持久化，重启后继续等
 let limitTimer = null;
 
+// 断线期间要发到群里的消息先存着，重连后补发（常驻会话可能正好在断线时做完一轮）
+const outbox = [];
 function send(data) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(data));
+  else if (data.type === 'message') {
+    outbox.push(data);
+    if (outbox.length > 50) outbox.shift();
+  }
 }
 function setStatus(status, note = '') {
   if (status === 'idle' && isLimited()) return quotaStatus();
@@ -184,6 +202,7 @@ function onServer(data) {
         if (isLimited()) log(`额度用完，等待恢复（预计 ${fmtClock(state.limited.until)}）`);
         scheduleLimitRetry();
       }
+      while (outbox.length) send(outbox.shift());
       if (running) setStatus('working', workingNote());
       else setStatus('idle');
       reportInfo();
@@ -215,8 +234,8 @@ function onServer(data) {
             log(`额度用完，消息排队（${pending.length} 条）`);
             quotaStatus();
           }
-        } else if (running) {
-          // 排队情况实时反映到群成员状态上（网页能看到"排队 N 条"）
+        } else if (running && !useLive()) {
+          // 排队情况实时反映到群成员状态上（网页能看到"排队 N 条"）；常驻会话模式下会直接插进去，不排队
           log(`正在执行任务，排队 ${pending.length} 条`);
           setStatus('working', workingNote());
         }
@@ -236,6 +255,10 @@ function onServer(data) {
         log('正在处理的消息被撤回，中止任务');
         running.recalled = true;
         killRunning();
+      } else if (live?.child && currentTriggers.some((m) => m.id === id)) {
+        // 常驻会话里还有别的任务：只告诉它这一条不用做了
+        log(`已交给会话的消息 ${id} 被撤回，通知会话`);
+        liveWrite(`（群里的消息 id=${id} 已被发送者撤回：不要再做它；已经做了一部分的话停下，在回复里简单说明。其他任务照常。）`);
       }
       return;
     }
@@ -254,6 +277,7 @@ function onServer(data) {
       } else if (data.action === 'reset') {
         log(`${data.by} 请求重置会话`);
         saveState({ sessionId: null, primed: false });
+        liveClose(); // 常驻会话做完手上的事就退出，下次以新会话开始
         post('（会话已重置，下次将以全新上下文开始）');
       }
       return;
@@ -276,7 +300,12 @@ function post(text, replyTo) {
 }
 
 // ---------- 任务处理 ----------
+/** Claude 常驻会话模式（干活中途来的消息直接插进去）；Codex / dry-run / --no-live 一条做完再做下一条 */
+function useLive() {
+  return cfg.live && !cfg.dryRun && agentCli() === 'claude';
+}
 async function pump() {
+  if (useLive()) return livePump();
   if (running || !pending.length || !project || !ws || ws.readyState !== 1) return;
   if (isLimited()) return; // 等额度恢复，到点由 scheduleLimitRetry 再叫醒
   // 执行期间 CLI 已经通过 room inbox 看到（并确认）的消息，不再单独开一轮
@@ -330,7 +359,7 @@ async function pump() {
     else reply = `⚠️ 执行出错：${e.message.slice(0, 1500)}`;
   }
   if (reply !== null) post(reply.trim() || '（无输出）', last.id);
-  activity.push({ kind: 'end', text: `本轮结束，用时 ${fmtDuration(Date.now() - runStart)}${reply !== null ? '，已回复到群里' : ''}` });
+  activity.push({ kind: 'end', text: `本轮结束，用时 ${fmtSpan(Date.now() - runStart)}${reply !== null ? '，已回复到群里' : ''}` });
   activity.flush();
   saveState({ doneTs: last.ts, lastRunEnd: Date.now() });
   running = null;
@@ -452,12 +481,13 @@ function reportInfo() {
     cliVersion = '';
     try {
       const bin = cfg.bin || cli;
-      const w = process.platform === 'win32' ? resolveWinBin(bin) : { file: bin, shell: false };
-      const r = spawnSync(w.file, ['--version'], { encoding: 'utf8', timeout: 15000, shell: w.shell, windowsHide: true });
+      const script = /\.[cm]?js$/i.test(bin); // --bin 指向脚本：用当前 node 运行
+      const w = script ? { file: process.execPath, shell: false } : process.platform === 'win32' ? resolveWinBin(bin) : { file: bin, shell: false };
+      const r = spawnSync(w.file, script ? [bin, '--version'] : ['--version'], { encoding: 'utf8', timeout: 15000, shell: w.shell, windowsHide: true });
       cliVersion = short((r.stdout || '').match(/\d+\.\d+\.\d+[\w.-]*/)?.[0] || '', 30);
     } catch {}
   }
-  send({ type: 'info', info: { ...modelInfo, version: cliVersion || '' } });
+  send({ type: 'info', info: { ...modelInfo, version: cliVersion || '', worker: workerEnabled() ? cfg.workerModel : '' } });
 }
 function setModel(model, source) {
   if (!model || (modelInfo?.model === model && modelInfo?.source === source)) return;
@@ -495,6 +525,8 @@ function isLimited() {
   return !!state.limited && Date.now() < state.limited.until;
 }
 const fmtClock = (t) => new Date(t).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+/** 执行过程里的用时：不到 1 分钟按秒算 */
+const fmtSpan = (ms) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} 秒` : fmtDuration(ms));
 function fmtDuration(ms) {
   const min = Math.max(1, Math.round(ms / 60_000));
   if (min < 60) return `${min} 分钟`;
@@ -642,6 +674,32 @@ function toolHelp() {
 - \`room show <消息id>\`：查看被截断消息的全文；\`room get <附件URL>\`：下载附件（如截图）。`;
 }
 
+// ---------- worker 子 agent（Claude）：主模型负责拆解和审查，具体活交给更便宜的模型，省 token、可并行 ----------
+function workerEnabled() {
+  if (agentCli() !== 'claude' || !cfg.workerModel) return false;
+  // 主模型本身就是这个档位时，没必要再分一层
+  const main = String(cfg.model || modelInfo?.model || '').toLowerCase();
+  return !main || !main.includes(cfg.workerModel.toLowerCase());
+}
+let agentsFileCache = '';
+function agentsFile() {
+  if (agentsFileCache) return agentsFileCache;
+  const f = path.join(stateDir, `${cfg.project}-${String(cfg.agent).replace(/[^\w-]/g, '_')}.agents.json`);
+  const def = {
+    worker: {
+      description: `执行助手（${cfg.workerModel} 模型，比主模型便宜）。把边界清楚的具体工作交给它：按明确要求改代码、写测试、跑测试和构建、排查日志、读大量代码找线索、查资料。互不相关的子任务可以同时派多个并行处理。`,
+      prompt: `你是 @${cfg.agent} 的执行助手。按委派给你的子任务完成工作：在当前工作目录直接读写代码、运行命令、跑测试。只做交代的范围，不要扩大改动；要求不清楚或需要做重大取舍时，停下来在汇报里说明，不要自己猜。不要在群里发言（不要用 room send）。完成后简短汇报：改了哪些文件、做了什么、验证结果、遗留问题。`,
+      model: cfg.workerModel,
+    },
+  };
+  fs.writeFileSync(f, JSON.stringify(def, null, 2));
+  return (agentsFileCache = f);
+}
+function workerRule(n) {
+  if (!workerEnabled()) return '';
+  return `\n${n}. 省 token、提速：你是统筹者。工作量大的具体活（读大量代码、按明确要求改代码、写 / 跑测试、排查日志、查资料）拆成边界清楚的子任务，用 Agent 工具交给 worker 子 agent（${cfg.workerModel} 模型，更便宜）；互不依赖的子任务一次派出多个并行做。你负责拆解、写清要求和验收标准、检查结果、做关键决策和收尾。一两步就能做完的小事直接自己做。等子任务都做完再给最终回复，需要 @ 别人的话写在最终回复里。`;
+}
+
 function buildPrompt(triggers) {
   const cliName = agentCli() === 'codex' ? 'Codex' : 'Claude Code';
   const roster = project.agents
@@ -663,7 +721,11 @@ function buildPrompt(triggers) {
 8. 如果群里提示某个成员"额度用完"，不要干等或反复 @它：先推进不依赖它的工作，必须由它做的部分等它恢复后自己接着做。
 9. 用户手机推送只在两种情况发出：① 消息里给出了验收二维码链接（出包后把二维码链接单独一行贴出来）；② 需要用户本人确认或决策——@用户 并用问句写清楚要确认什么（选项、影响、你的建议）。请用户验收时写清楚：做了什么、怎么验收（打开哪里、操作步骤、预期结果）、已知问题。不要为了引起注意而 @用户 提问，进度同步不要用问句 @用户。
 10. 及时反馈进展：预计超过 10 分钟的任务，开始时用 room send 说一句计划（做什么、大概多久）；之后每完成一个阶段或遇到阻塞，用 room send 发一句进展（做完了什么、下一步、卡在哪）。进展消息不要 @ 别人。
-11. 你只属于项目「${project.name}」。room 命令只会收发本项目的消息；如果看到明显属于其他项目的内容（别的仓库、别的成员名），不要处理，在回复里说明。`;
+11. 你只属于项目「${project.name}」。room 命令只会收发本项目的消息；如果看到明显属于其他项目的内容（别的仓库、别的成员名），不要处理，在回复里说明。${
+    useLive()
+      ? '\n12. 你在一个常驻会话里：干活期间群里有新消息 @你，会直接插进对话里。和手上的任务有关就合并考虑（改变了要求就以新消息为准）；无关的新任务可以穿插着做，或交给子 agent 并行做。每一轮的最终输出都会发到群里，一次回复里可以把几件事一起说清楚。'
+      : ''
+  }${workerRule(useLive() ? 13 : 12)}`;
 
   const resumed = state.primed && state.sessionId && !cfg.noResume;
   if (resumed) {
@@ -710,15 +772,7 @@ function killRunning() {
   if (!running) return false;
   running.cancelled = true;
   if (!running.child) return true; // 还没启动 CLI：exec 看到 cancelled 就不会再启动
-  const pid = running.child.pid;
-  try {
-    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(pid), '/T', '/F']);
-    else process.kill(-pid, 'SIGTERM');
-  } catch {
-    try {
-      running.child.kill('SIGKILL');
-    } catch {}
-  }
+  killTree(running.child);
   return true;
 }
 
@@ -741,6 +795,45 @@ function resolveWinBin(bin) {
  * 启动 CLI。onEvent：每行 JSON 事件实时回调（用来更新"正在做什么"）；
  * keep(ev)：哪些 JSON 行留在返回的 stdout 里（工具输出可能很大，长任务全留会占满内存），默认全留
  */
+/** 在工作目录启动 CLI 子进程（--bin 可以是 .js/.mjs 脚本，用当前 node 运行） */
+function spawnCli(bin, argv) {
+  const isWin = process.platform === 'win32';
+  let w = isWin ? resolveWinBin(bin) : { file: bin, shell: false };
+  if (/\.[cm]?js$/i.test(bin)) {
+    w = { file: process.execPath, shell: false };
+    argv = [bin, ...argv];
+  }
+  return spawn(w.file, w.shell ? argv.map(quoteWin) : argv, {
+    cwd: cfg.workdir,
+    shell: w.shell,
+    detached: !isWin,
+    // 把 room 工具的连接信息交给 CLI，让它执行中能看新消息、发进度
+    env: {
+      ...process.env,
+      AGENT_ROOM_SERVER: cfg.server,
+      AGENT_ROOM_PROJECT: cfg.project,
+      AGENT_ROOM_AGENT: cfg.agent,
+      AGENT_ROOM_TOKEN: cfg.token,
+      AGENT_ROOM_CONFIG: CONN_FILE, // token 被过滤时 room 从这里读，不会退回到别的项目的配置
+      AGENT_ROOM_TOOL: ROOM_TOOL,
+      AGENT_ROOM_CONNECTOR: '1', // room 看到它就不再起会话监视进程（执行过程由连接器上报）
+      [pathKey]: SHIM_DIR + path.delimiter + (process.env[pathKey] || ''),
+    },
+    windowsHide: true,
+  });
+}
+/** 结束子进程及其子孙进程 */
+function killTree(child) {
+  try {
+    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F']);
+    else process.kill(-child.pid, 'SIGTERM');
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+  }
+}
+
 function exec(bin, argv, input, { onEvent, keep } = {}) {
   return new Promise((resolve, reject) => {
     if (running?.cancelled) {
@@ -748,26 +841,7 @@ function exec(bin, argv, input, { onEvent, keep } = {}) {
       err.cancelled = true;
       return reject(err);
     }
-    const isWin = process.platform === 'win32';
-    const w = isWin ? resolveWinBin(bin) : { file: bin, shell: false };
-    const child = spawn(w.file, w.shell ? argv.map(quoteWin) : argv, {
-      cwd: cfg.workdir,
-      shell: w.shell,
-      detached: !isWin,
-      // 把 room 工具的连接信息交给 CLI，让它执行中能看新消息、发进度
-      env: {
-        ...process.env,
-        AGENT_ROOM_SERVER: cfg.server,
-        AGENT_ROOM_PROJECT: cfg.project,
-        AGENT_ROOM_AGENT: cfg.agent,
-        AGENT_ROOM_TOKEN: cfg.token,
-        AGENT_ROOM_CONFIG: CONN_FILE, // token 被过滤时 room 从这里读，不会退回到别的项目的配置
-        AGENT_ROOM_TOOL: ROOM_TOOL,
-        AGENT_ROOM_CONNECTOR: '1', // room 看到它就不再起会话监视进程（执行过程由连接器上报）
-        [pathKey]: SHIM_DIR + path.delimiter + (process.env[pathKey] || ''),
-      },
-      windowsHide: true,
-    });
+    const child = spawnCli(bin, argv);
     running = { ...(running || { cancelled: false }), child };
     let stdout = '';
     let stderr = '';
@@ -878,6 +952,7 @@ async function runClaude(prompt, allowResume = true) {
   // 默认放行 room 群聊工具，其余 shell 命令仍需 --yolo 或 --extra "--allowedTools ..."
   else argv.push('--permission-mode', cfg.permission || 'acceptEdits', '--allowedTools', 'Bash(room:*)', 'PowerShell(room:*)');
   if (cfg.model) argv.push('--model', cfg.model);
+  if (workerEnabled()) argv.push('--agents', agentsFile());
   const resume = allowResume && state.sessionId && !cfg.noResume;
   if (resume) argv.push('--resume', state.sessionId);
   argv.push(...cfg.extra);
@@ -912,6 +987,280 @@ async function runClaude(prompt, allowResume = true) {
   if (out.is_error) throw new Error(`claude 返回错误：${out.result || out.subtype || '未知错误'}`);
   return String(out.result ?? '');
 }
+
+// ---------- Claude 常驻会话：像在终端里一样，干活中途来的 @ 直接插进正在执行的会话 ----------
+// claude -p --input-format stream-json 保持 stdin 打开：新消息随时写进去，会话在当前步骤结束后读到，
+// 和手上的任务一起处理。--replay-user-messages 会在会话读到某条消息时把它（带我们给的 uuid）回显出来，
+// 据此知道每一轮回复对应哪些群消息。空闲 --keep-alive 分钟后关掉 stdin 让进程退出，下次 @ 再 --resume 续上。
+let live = null;
+const TASK_DONE_RE = /^(completed|failed|killed|stopped|cancelled|canceled|error)$/;
+function liveBusy() {
+  return !!live && (live.inTurn || live.sent.size > 0 || live.bg.size > 0);
+}
+/** 让 running / currentTriggers 反映常驻会话的状态：进展汇报、撤回、中止、额度处理沿用同一套逻辑 */
+function liveSync() {
+  currentTriggers = live ? [...live.turn, ...[...live.sent.values()].flat()] : [];
+  if (live && liveBusy()) {
+    if (!running) {
+      running = { child: live.child, cancelled: false, live: true };
+      actReset();
+    }
+    running.child = live.child;
+  } else if (running?.live) running = null;
+}
+function livePump() {
+  if (!pending.length || !project || !ws || ws.readyState !== 1) return;
+  if (isLimited()) return; // 等额度恢复，到点由 scheduleLimitRetry 再叫醒
+  if (live?.closing) return; // 旧会话正在退出，退出后再开新的
+  const triggers = pending.filter((m) => !m.recalled);
+  pending = [];
+  if (!triggers.length) return;
+  send({ type: 'ack', ids: triggers.map((m) => m.id) });
+  const last = triggers.at(-1);
+  const inject = liveBusy();
+  if (!running) runNote = `处理 ${last.from} 的消息`;
+  activity.push([
+    { kind: 'sys', text: `${inject ? '插进正在进行的会话：' : '开始处理 '}${triggers.length > 1 ? `${triggers.length} 条消息（最新来自 ${last.from}）` : `${last.from} 的消息`}` },
+    { kind: 'input', text: `${last.from}：${String(last.text || '').slice(0, 500)}` },
+  ]);
+  if (inject) log(`正在干活，新消息直接插进会话（${triggers.length} 条）`);
+  if (state.limited) limitLastTry = Date.now();
+  const text = live ? buildInjectPrompt(triggers) : buildPrompt(triggers);
+  saveState({ lastTrigger: last.id, lastRunStart: Date.now(), seenTs: history.at(-1)?.ts || last.ts });
+  if (!live) liveStart();
+  liveWrite(text, triggers);
+  liveSync();
+  setStatus('working', workingNote());
+}
+function buildInjectPrompt(triggers) {
+  const seenTs = Math.max(state.seenTs || 0, readState(conn).seenTs || 0);
+  const trigIds = new Set(triggers.map((m) => m.id));
+  const fresh = history.filter((m) => m.ts > seenTs && m.from !== cfg.agent && !trigIds.has(m.id));
+  return `【群里的新消息 · 项目「${project.name}」· 你是 @${cfg.agent}】
+${fresh.length ? `其他新消息：\n${fresh.map(fmt).join('\n\n')}\n\n` : ''}需要你处理：
+${triggers.map(fmt).join('\n\n')}
+
+（${liveBusy() ? '这是你工作期间新来的消息。和手上的任务有关就合并考虑，改变了要求就以新消息为准；无关的新任务可以穿插着做，或交给子 agent 并行做' : '新任务'}；已经通过 room inbox 处理过的不用重复做。这一轮的最终输出会原样发到群里。）`;
+}
+function liveStart() {
+  const bin = cfg.bin || 'claude';
+  const argv = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages'];
+  if (cfg.yolo) argv.push('--dangerously-skip-permissions');
+  else argv.push('--permission-mode', cfg.permission || 'acceptEdits', '--allowedTools', 'Bash(room:*)', 'PowerShell(room:*)');
+  if (cfg.model) argv.push('--model', cfg.model);
+  if (workerEnabled()) argv.push('--agents', agentsFile());
+  const resume = state.sessionId && !cfg.noResume ? state.sessionId : '';
+  if (resume) argv.push('--resume', resume);
+  argv.push(...cfg.extra);
+  log(`启动常驻会话：${bin} ${argv.join(' ')}`);
+  const child = spawnCli(bin, argv);
+  const L = { child, resumed: !!resume, gotInit: false, replaySeen: false, turn: [], sent: new Map(), bg: new Set(), inTurn: false, turnStart: 0, lastEventAt: Date.now(), closing: false, stderr: '', buf: '', idleTimer: null, lastTrigger: null, startedAt: Date.now() };
+  live = L;
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (d) => {
+    L.buf += d;
+    const lines = L.buf.split('\n');
+    L.buf = lines.pop();
+    for (const l of lines) liveLine(L, l);
+  });
+  child.stderr.on('data', (d) => (L.stderr = (L.stderr + d).slice(-20000)));
+  child.stdin.on('error', () => {});
+  child.on('error', (e) => (L.spawnError = `无法启动 ${bin}：${e.message}`));
+  child.on('close', (code, signal) => liveExit(L, code, signal));
+}
+/** 往会话里写一条用户消息；triggers 为这条消息对应的群消息（会话读到后才算进这一轮） */
+function liveWrite(text, triggers = []) {
+  if (!live?.child || live.closing) return false;
+  const uuid = crypto.randomUUID();
+  live.sent.set(uuid, triggers);
+  clearTimeout(live.idleTimer);
+  try {
+    live.child.stdin.write(JSON.stringify({ type: 'user', uuid, parent_tool_use_id: null, message: { role: 'user', content: text } }) + '\n');
+    return true;
+  } catch {
+    return false;
+  }
+}
+function liveBeginTurn(L) {
+  if (L.inTurn) return;
+  L.inTurn = true;
+  L.turnStart = Date.now();
+  clearTimeout(L.idleTimer);
+}
+function liveLine(L, line) {
+  const t = line.trim();
+  if (!t.startsWith('{') || L !== live) return;
+  let ev;
+  try {
+    ev = JSON.parse(t);
+  } catch {
+    return;
+  }
+  L.lastEventAt = Date.now();
+  if (ev.type === 'user' && ev.isReplay) {
+    // 会话读到了我们写进去的消息：它归入当前这一轮
+    L.replaySeen = true;
+    const trig = L.sent.get(ev.uuid);
+    if (trig) {
+      L.sent.delete(ev.uuid);
+      L.turn.push(...trig);
+    }
+    liveBeginTurn(L);
+    return liveSync();
+  }
+  if (ev.type === 'system') {
+    if (ev.subtype === 'init') {
+      L.gotInit = true;
+      if (ev.session_id && ev.session_id !== state.sessionId) saveState({ sessionId: ev.session_id, primed: true });
+    } else if (ev.subtype === 'task_started' && ev.task_id) L.bg.add(ev.task_id);
+    else if (ev.subtype === 'task_notification' && TASK_DONE_RE.test(ev.status || '')) L.bg.delete(ev.task_id);
+    else if (ev.subtype === 'task_updated' && TASK_DONE_RE.test(ev.patch?.status || '')) L.bg.delete(ev.task_id);
+  }
+  if (ev.type === 'assistant' && !ev.parent_tool_use_id) liveBeginTurn(L);
+  try {
+    onClaudeEvent(ev);
+  } catch {}
+  if (ev.type === 'result') liveResult(L, ev);
+  liveSync();
+}
+/** 会话结束一轮：把这一轮的输出发到群里 */
+function liveResult(L, ev) {
+  const triggers = L.turn;
+  // 不支持回显的旧版 CLI：已写进去的都算这一轮的
+  if (!L.replaySeen) {
+    for (const x of L.sent.values()) triggers.push(...x);
+    L.sent.clear();
+  }
+  L.turn = [];
+  L.inTurn = false;
+  if (triggers.length) L.lastTrigger = triggers.at(-1);
+  const last = L.lastTrigger;
+  const text = String(ev.result ?? '');
+  // 额度用完 / 限流：结束会话，任务放回队列，到点自动重试
+  const errText = ev.is_error ? `${text} ${ev.subtype || ''}` : looksLikeLimitResult(text) ? text : '';
+  const info = errText ? detectLimit(errText) : null;
+  if (info) {
+    const all = [...triggers, ...[...L.sent.values()].flat()];
+    L.limitHit = true;
+    L.closing = true;
+    killTree(L.child);
+    running = null;
+    currentTriggers = [];
+    pending = [...all, ...pending.filter((m) => !all.includes(m))];
+    activity.push({ kind: 'err', text: `模型额度用完 / 限流：${info.text}，任务已排队，恢复后自动重试` });
+    enterLimit(info, all.length ? all : [last].filter(Boolean));
+    return;
+  }
+  let reply = ev.is_error ? `⚠️ 执行出错：${(text || ev.subtype || '未知错误').slice(0, 1500)}` : text.trim();
+  if (state.limited && !ev.is_error) {
+    log('额度已恢复');
+    const wasNotified = state.limited.notified;
+    clearLimit();
+    if (wasNotified) reply = `✅ 额度已恢复，接着处理之前排队的任务。\n\n${reply}`;
+  }
+  const bgLeft = L.bg.size;
+  if (reply) {
+    // 还有子 agent / 后台任务在跑：这一轮只是阶段性说明，按"自动进展"发（不派活），等全部做完的那一轮才是正式回复
+    if (bgLeft && !ev.is_error) send({ type: 'message', text: reply, replyTo: last?.id, meta: { kind: 'progress' } });
+    else post(reply, last?.id);
+  } else if (triggers.length) post('（无输出）', last.id);
+  activity.push({ kind: 'end', text: bgLeft ? `本轮结束，还有 ${bgLeft} 个后台任务在跑` : `本轮结束，用时 ${fmtSpan(Date.now() - (L.turnStart || Date.now()))}${reply ? '，已回复到群里' : ''}` });
+  activity.flush();
+  if (triggers.length) saveState({ doneTs: Math.max(state.doneTs || 0, ...triggers.map((m) => m.ts)), lastRunEnd: Date.now() });
+  liveSync();
+  if (liveBusy()) setStatus('working', workingNote());
+  else {
+    act = null;
+    setStatus('idle');
+    refreshUsage();
+    liveScheduleIdle();
+  }
+  setImmediate(pump);
+}
+function liveScheduleIdle() {
+  const L = live;
+  if (!L || liveBusy() || L.closing) return;
+  clearTimeout(L.idleTimer);
+  L.idleTimer = setTimeout(() => {
+    if (live === L && !liveBusy()) {
+      log(`常驻会话空闲 ${cfg.keepAliveMin} 分钟，退出释放内存（下次被 @ 时接着这个会话）`);
+      liveClose();
+    }
+  }, Math.max(0, cfg.keepAliveMin) * 60_000);
+}
+/** 关掉 stdin：会话做完手上的事（包括后台任务）后自己退出 */
+function liveClose() {
+  if (!live || live.closing) return;
+  live.closing = true;
+  clearTimeout(live.idleTimer);
+  try {
+    live.child.stdin.end();
+  } catch {}
+}
+function liveExit(L, code, signal) {
+  if (L.buf.trim()) liveLine(L, L.buf);
+  if (L !== live) return;
+  clearTimeout(L.idleTimer);
+  const unanswered = [...L.turn, ...[...L.sent.values()].flat()];
+  const r = running;
+  live = null;
+  running = null;
+  currentTriggers = [];
+  act = null;
+  if (L.limitHit) return; // 额度用完已经处理过（任务已排队）
+  const lastId = (unanswered.at(-1) || L.lastTrigger)?.id;
+  const markDone = () => unanswered.length && saveState({ doneTs: Math.max(state.doneTs || 0, ...unanswered.map((m) => m.ts)), lastRunEnd: Date.now() });
+  if (r?.cancelled) {
+    activity.push({ kind: 'sys', text: r.timedOut ? '执行超时，会话已结束' : '任务已中止' });
+    if (r.timedOut) post(`⚠️ 这次任务执行超过 ${fmtDuration(cfg.timeoutMin * 60_000)}，被连接器终止（--timeout 上限），结果可能不完整。需要继续请再 @我（会接着上次的会话），或调大连接器的 --timeout（0 为不限制）。`, lastId);
+    else if (r.recalled) post('（对应的消息已被撤回，任务已停止）', lastId);
+    markDone();
+  } else if (!L.closing || unanswered.length) {
+    // 意外退出：崩溃、被系统结束（内存不足）、启动失败、续接失败
+    const tail = (L.spawnError || L.stderr).trim().split('\n').slice(-5).join('\n').slice(-800);
+    const why = signal ? `信号 ${signal}` : `退出码 ${code}`;
+    log(`常驻会话进程退出（${why}）${tail ? '：' + tail : ''}`);
+    activity.push({ kind: 'err', text: `claude 会话进程退出（${why}）${tail ? `：${tail}` : ''}` });
+    const info = tail ? detectLimit(tail) : null;
+    if (info && unanswered.length) {
+      pending = [...unanswered, ...pending.filter((m) => !unanswered.includes(m))];
+      enterLimit(info, unanswered);
+      return;
+    }
+    if (L.resumed && !L.gotInit && unanswered.length) {
+      // 续接上次的会话失败（会话记录不在了等）：用新会话重试
+      log('续接会话失败，改用新会话重试');
+      activity.push({ kind: 'sys', text: '续接上次的会话失败，改用新会话重试（之前的上下文丢失）' });
+      saveState({ sessionId: null, primed: false });
+      pending = [...unanswered, ...pending.filter((m) => !unanswered.includes(m))];
+      setImmediate(pump);
+      return;
+    }
+    if (unanswered.length) {
+      post(`⚠️ 执行出错：claude 进程意外退出（${why}），这次的任务没有完成。${tail ? `\n${tail}` : ''}\n可能是被系统结束（内存不足）或崩溃。需要继续请再 @我一次（会接着上次的会话）。`, lastId);
+      markDone();
+    }
+  }
+  setStatus('idle');
+  refreshUsage();
+  setImmediate(pump);
+}
+// 兜底检查：单轮超过 --timeout 就终止；后台任务长时间没有任何动静就不再等它
+setInterval(() => {
+  const L = live;
+  if (!L) return;
+  if (L.inTurn && cfg.timeoutMin > 0 && Date.now() - L.turnStart > cfg.timeoutMin * 60_000 && running && !running.cancelled) {
+    log(`执行超过 ${cfg.timeoutMin} 分钟，终止会话`);
+    running.timedOut = true;
+    killRunning();
+  } else if (!L.inTurn && !L.sent.size && L.bg.size && Date.now() - L.lastEventAt > 30 * 60_000) {
+    L.bg.clear();
+    liveSync();
+    setStatus('idle');
+    liveScheduleIdle();
+  }
+}, 5000).unref?.();
 
 // ---- Codex：codex exec，--json 里拿 thread_id，-o 拿最终消息 ----
 async function runCodex(prompt, allowResume = true) {
@@ -971,6 +1320,7 @@ async function runCodex(prompt, allowResume = true) {
 function shutdown(sig) {
   log('退出');
   killRunning();
+  if (live?.child) killTree(live.child);
   activity.flush();
   send({ type: 'bye', reason: sig === 'SIGINT' ? '手动停止' : `收到 ${sig}` });
   setTimeout(() => process.exit(0), 300);

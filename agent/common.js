@@ -745,6 +745,8 @@ export function claudeActivity(ev) {
     if (ev.is_error) add('err', `本轮出错：${oneLine(ev.result || ev.subtype, 300)}`);
     else add('sys', `本轮完成${ev.duration_ms ? `，用时 ${Math.round(ev.duration_ms / 1000)} 秒` : ''}`);
   }
+  // 子 agent 的动作（stream-json 里带 parent_tool_use_id）：标出来，和主 agent 的区分开
+  if (ev.parent_tool_use_id) for (const e of out) if (e.text) e.text = `〔子agent〕${e.text}`;
   return out;
 }
 

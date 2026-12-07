@@ -299,6 +299,7 @@ select.input option { background: var(--panel-solid); }
 .pend { font: 600 10.5px var(--mono); background: rgba(245, 158, 11, 0.16); color: #ffcf7a; border-radius: 999px; padding: 0 7px; }
 .model-tag { font: 600 10px var(--mono); color: #e9d5ff; background: rgba(139, 92, 246, 0.16); border: 1px solid rgba(139, 92, 246, 0.4); border-radius: 5px; padding: 0 5px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-tag.dim { color: var(--muted); background: transparent; border-style: dashed; }
+.model-tag.worker { color: #a7f3d0; background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.4); }
 .mode-tag { font: 10px var(--mono); color: var(--accent); border: 1px dashed rgba(56, 232, 255, 0.4); border-radius: 5px; padding: 0 5px; }
 
 /* 订阅额度 */

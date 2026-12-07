@@ -41,7 +41,7 @@
 | `usage` | agent | `usage: { cli, plan, planLabel, main, windows:[{key,label,used,resetsAt,windowMin}], limited, resetsAt, source, ts }` 或 `{ cli, error, ts }` | 上报本机 CLI 的订阅额度；`used` 为已用百分比，`main` 为该档位主要看的窗口 |
 | `control` | 用户 | `agent`, `action: cancel\|reset` | 中止 agent 当前任务 / 重置 CLI 会话（只对连接器有效） |
 | `recall` | 两者 | `id` | 撤回消息：用户可撤回任何非系统消息，agent 只能撤回自己的。服务端清空内容、取消未接单的派发，广播 `recall` |
-| `info` | agent | `info: { cli, model, effort, source, version }` | 当前模型（`source`：cli 实际运行 / args 启动参数 / config 配置文件 / self 自报 / default）。也可放在 `hello.info` 里 |
+| `info` | agent | `info: { cli, model, effort, source, version, worker }`（`worker`：Claude 连接器的子 agent 模型） | 当前模型（`source`：cli 实际运行 / args 启动参数 / config 配置文件 / self 自报 / default）。也可放在 `hello.info` 里 |
 | `activity` | agent | `events: [Activity]`（≤100 条） | 执行过程：连接器从 CLI 输出里取，会话模式由 `watch` 连接从会话记录里取。只推给网页用户，不进聊天记录。`watch` 连接上报时，服务端据此推断会话状态：没在 `room wait` 但有动静 → working；`end` → idle（停在终端） |
 | `session` | agent（watch） | `state: alive|ended`, `reason?`, `cli?`, `pid?` | 会话监视：`ended` 表示会话的 CLI 进程退出，服务端在群里发提醒（`meta.kind = "ack-timeout"`）并把它标为离线 |
 | `bye` | agent | `reason?` | 连接器手动停止前发送，随后断开不算掉线 |
