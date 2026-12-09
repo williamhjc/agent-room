@@ -624,3 +624,82 @@ test('Claude 常驻会话：干活中途被 @ 直接插进会话一起做；子 
   await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && /收到：任务E/.test(m.text)), 10000);
   user.ws.close();
 });
+
+test('额度查询：本机几个连接器共用一份缓存；接口限速（429）时退避，期间显示上一次的数据而不是报错', async () => {
+  // 假的额度接口：第一次正常返回，之后一直 429
+  let hits = 0;
+  const http = await import('node:http');
+  const srv = http.createServer((req, res) => {
+    hits++;
+    if (hits === 1) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ five_hour: { utilization: 30, resets_at: new Date(Date.now() + 3600e3).toISOString() }, seven_day: { utilization: 50 } }));
+    }
+    res.writeHead(429, { 'Retry-After': '120' });
+    res.end('rate limited');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const home = path.join(tmp, 'usage-home');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude', '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'x', subscriptionType: 'max', rateLimitTier: 'default_claude_max_20x', expiresAt: Date.now() + 3600e3 } }));
+  const script = path.join(tmp, 'usage-check.mjs');
+  fs.writeFileSync(
+    script,
+    `import { fetchUsage } from ${JSON.stringify(new URL('../agent/common.js', import.meta.url).href)};
+const mode = process.argv[2];
+const u = await fetchUsage('claude', { maxAgeMs: mode === 'fresh' ? 0 : 4 * 60_000 });
+console.log(JSON.stringify(u));`
+  );
+  const run = async (mode = '') => {
+    const p = start([script, mode], { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'), AGENT_ROOM_CLAUDE_USAGE_URL: `http://127.0.0.1:${srv.address().port}/usage` });
+    assert.equal(await exited(p), 0);
+    return JSON.parse(p.out.trim().split('\n').at(-1));
+  };
+  try {
+    const u1 = await run();
+    assert.equal(hits, 1);
+    assert.equal(u1.planLabel, 'Max 20x');
+    assert.ok(!u1.error && !u1.stale);
+    // 另一个项目的连接器：4 分钟内直接用缓存，不再请求接口
+    const u2 = await run();
+    assert.equal(hits, 1, '共用缓存');
+    assert.deepEqual(u2.windows, u1.windows);
+    // 需要新数据但接口限速：不报错，显示上次的数据并说明；按 Retry-After 退避，退避期间不再请求
+    const u3 = await run('fresh');
+    assert.equal(hits, 2);
+    assert.ok(!u3.error && u3.stale);
+    assert.match(u3.note, /限速（HTTP 429）/);
+    assert.equal(u3.windows.length, u1.windows.length);
+    const u4 = await run('fresh');
+    assert.equal(hits, 2, '退避期间不再请求');
+    assert.ok(u4.stale && /限速/.test(u4.note));
+  } finally {
+    srv.close();
+  }
+});
+
+test('子 agent 名额：Claude 同时最多 2 个子 agent，超出的被拒绝并告诉模型原因，做完后释放；阶段性输出里 @ 人会正常派活', async () => {
+  const { project, tok } = await newProject([
+    { name: 'Alice', type: 'claude', role: '开发' },
+    { name: 'Bob', type: 'codex', role: '测试' },
+  ]);
+  const user = await userClient(project.id);
+  start(['agent/connector.js', '--server', WSURL, '--project', project.id, '--agent', 'Alice', '--token', tok.Alice, '--workdir', path.join(tmp, 'wd-gate'), '--bin', path.resolve('test/fake-claude.mjs'), '--progress-interval', '0', '--usage-interval', '0'], { FAKE_CLAUDE_LOG: path.join(tmp, 'fake-gate.log') });
+  await waitFor(() => user.presence.find((a) => a.name === 'Alice' && a.online));
+  user.say('@Alice [子agent:3] 任务G');
+  const r1 = await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && /子agent：/.test(m.text)), 15000);
+  assert.match(r1.text, /成功 2，拒绝 1/);
+  assert.match(r1.text, /同时最多跑 2 个子 agent/);
+  // 上一批做完、名额释放：再派 2 个都能成功
+  user.say('@Alice [子agent:2] 任务H');
+  const r2 = await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && /子agent：/.test(m.text) && m.id !== r1.id), 15000);
+  assert.match(r2.text, /成功 2，拒绝 0/);
+
+  // 子 agent 在后台跑时的阶段性输出里 @Bob：按普通消息发，Bob 能收到派活
+  user.say('@Alice [后台:1][找人:Bob] 任务F');
+  const mid = await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && /后台跑着：任务F/.test(m.text)), 10000);
+  assert.ok(!mid.meta, '不按"自动进展"发');
+  assert.deepEqual(mid.dispatch, ['Bob']);
+  await waitFor(() => user.presence.find((a) => a.name === 'Bob' && a.pending >= 1));
+  user.ws.close();
+});

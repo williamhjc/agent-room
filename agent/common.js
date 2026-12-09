@@ -1,4 +1,5 @@
 // connector.js 与 room.js 共用的工具：配置、本地状态、消息格式化、WS 连接、上传
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -390,7 +391,13 @@ function jwtPayload(t) {
 async function getJson(url, headers) {
   const res = await fetch(url, { headers: { Accept: 'application/json', ...headers }, signal: AbortSignal.timeout(15000) });
   const text = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status}${text ? '：' + text.replace(/\s+/g, ' ').slice(0, 160) : ''}`);
+  if (!res.ok) {
+    const e = new Error(`HTTP ${res.status}${text ? '：' + text.replace(/\s+/g, ' ').slice(0, 160) : ''}`);
+    e.status = res.status;
+    const ra = res.headers.get('retry-after');
+    if (ra) e.retryAfterMs = /^\d+$/.test(ra) ? +ra * 1000 : Math.max(0, Date.parse(ra) - Date.now()) || undefined;
+    throw e;
+  }
   return JSON.parse(text);
 }
 const PLAN_LABEL = { free: 'Free', plus: 'Plus', pro: 'Pro', team: 'Team', business: 'Business', enterprise: 'Enterprise', edu: 'Edu', max: 'Max' };
@@ -551,7 +558,8 @@ async function claudeUsage() {
   // Max 档的 5 小时窗口很宽，先撞的是周额度；Pro 先撞 5 小时
   u.main = sub === 'max' ? 'week' : '5h';
   if (c.expiresAt && c.expiresAt < Date.now()) throw new Error('Claude 登录令牌已过期，Claude CLI 下次运行时会自动刷新');
-  const d = await getJson('https://api.anthropic.com/api/oauth/usage', {
+  // AGENT_ROOM_CLAUDE_USAGE_URL：测试时换成本地假接口
+  const d = await getJson(process.env.AGENT_ROOM_CLAUDE_USAGE_URL || 'https://api.anthropic.com/api/oauth/usage', {
     Authorization: `Bearer ${c.accessToken}`,
     'anthropic-beta': 'oauth-2025-04-20',
     'User-Agent': 'agent-room',
@@ -567,23 +575,113 @@ async function claudeUsage() {
   return finishUsage(u);
 }
 
+// ---------- 额度查询的本机共享缓存 ----------
+// 同一台电脑上几个项目的连接器 / room 命令用的往往是同一个账号，各查各的很容易被接口限速（HTTP 429）。
+// 所以按账号（CLI + 登录信息所在目录）在 ~/.agent-room/state 里共用一份结果：没过期就直接用；
+// 同一时间只让一个进程去查，其他的等它的结果；被限速就退避（优先按 Retry-After），期间继续用上一次查到的数据。
+const USAGE_STALE_MAX = 6 * 3600_000; // 被限速 / 出错时，最多拿多久以前的数据顶上
+function usageCacheFile(cli) {
+  const home = cli === 'codex' ? codexHome() : process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+  const key = crypto.createHash('sha1').update(`${cli}|${path.resolve(home).toLowerCase()}`).digest('hex').slice(0, 10);
+  return path.join(stateDir, `usage-${cli}-${key}.json`);
+}
+function writeJsonAtomic(f, data) {
+  try {
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    const tmp = `${f}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data));
+    try {
+      fs.renameSync(tmp, f);
+    } catch {
+      fs.rmSync(tmp, { force: true });
+      fs.writeFileSync(f, JSON.stringify(data));
+    }
+  } catch {}
+}
+/** 拿查询锁：拿到返回 true；别人正在查（30 秒内的锁）返回 false */
+function takeUsageLock(lock) {
+  try {
+    fs.mkdirSync(path.dirname(lock), { recursive: true }); // 新机器上状态目录可能还没有
+  } catch {}
+  for (let i = 0; i < 2; i++) {
+    try {
+      fs.mkdirSync(lock);
+      return true;
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs < 30_000) return false;
+        fs.rmSync(lock, { recursive: true, force: true }); // 上一个查询的进程挂了
+      } catch {}
+    }
+  }
+  return false;
+}
+const fmtAgo = (ms) => {
+  const m = Math.round(ms / 60_000);
+  return m < 1 ? '不到 1 分钟' : m < 60 ? `${m} 分钟` : `${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分钟` : ''}`;
+};
+/** 出错 / 限速时：有不太旧的数据就用它（标上是多久前的），没有才报错 */
+function usageFallback(cli, cache, errText) {
+  const ok = cache?.ok;
+  if (ok && Date.now() - cache.okAt < USAGE_STALE_MAX) {
+    return { ...ok, ts: cache.okAt, stale: true, note: `${errText}，显示的是 ${fmtAgo(Date.now() - cache.okAt)}前查到的数据` };
+  }
+  return { cli, error: errText, ts: Date.now() };
+}
+async function queryUsage(cli) {
+  const u = cli === 'codex' ? await codexUsage() : cli === 'claude' ? await claudeUsage() : null;
+  if (!u) throw new Error(`不支持查询 ${cli} 的额度`);
+  return u;
+}
+
 /**
- * 查询本机某个 CLI 的订阅额度。不会抛错：失败时返回 { cli, error }。
+ * 查询本机某个 CLI 的订阅额度。不会抛错：失败时返回 { cli, error }；被限速等临时失败时返回上一次的数据（stale: true，note 说明）。
  * 返回 { cli, plan, planLabel, main, windows:[{key,label,used,resetsAt,windowMin}], limited, resetsAt, source, ts }
- * 测试用：环境变量 AGENT_ROOM_FAKE_USAGE 为 JSON 时直接用它
+ * maxAgeMs：本机缓存多新就直接用（默认 4 分钟）。测试用：环境变量 AGENT_ROOM_FAKE_USAGE 为 JSON 时直接用它
  */
-export async function fetchUsage(cli) {
+export async function fetchUsage(cli, { maxAgeMs = 4 * 60_000 } = {}) {
   const ts = Date.now();
   try {
     if (process.env.AGENT_ROOM_FAKE_USAGE) {
       const f = JSON.parse(process.env.AGENT_ROOM_FAKE_USAGE);
       return { ...finishUsage({ cli, source: 'fake', ...f, windows: (f.windows || []).map(mkWindow) }), ts };
     }
-    const u = cli === 'codex' ? await codexUsage() : cli === 'claude' ? await claudeUsage() : null;
-    if (!u) return { cli, error: `不支持查询 ${cli} 的额度`, ts };
-    return { ...u, ts };
   } catch (e) {
     return { cli, error: String(e.message || e).slice(0, 200), ts };
+  }
+  if (!['claude', 'codex'].includes(cli)) return { cli, error: `不支持查询 ${cli} 的额度`, ts };
+  const file = usageCacheFile(cli);
+  const lock = `${file}.lock`;
+  const read = () => readJsonFile(file) || {};
+  let cache = read();
+  if (cache.ok && ts - cache.okAt < maxAgeMs) return { ...cache.ok, ts: cache.okAt };
+  if (cache.backoffUntil > ts) return usageFallback(cli, cache, cache.err || '额度接口限速中');
+  if (!takeUsageLock(lock)) {
+    // 别的进程正在查：等它的结果（最多 20 秒）
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      cache = read();
+      if ((cache.okAt || 0) >= ts || (cache.errAt || 0) >= ts) break;
+    }
+    if (cache.ok && (cache.okAt || 0) >= (cache.errAt || 0)) return { ...cache.ok, ts: cache.okAt };
+    return usageFallback(cli, cache, cache.err || '额度查询中，稍后再看');
+  }
+  try {
+    const u = await queryUsage(cli);
+    writeJsonAtomic(file, { ok: u, okAt: Date.now() });
+    return { ...u, ts: Date.now() };
+  } catch (e) {
+    const msg = String(e.message || e).slice(0, 200);
+    const now = Date.now();
+    const limited = e.status === 429 || /\b429\b|rate.?limit|too many/i.test(msg);
+    // 限速：按 Retry-After 退避，没给就 5 分钟起、连续限速翻倍，最多 1 小时；其他错误 1 分钟内不重查
+    const prev = cache.backoffMs || 0;
+    const backoffMs = limited ? Math.min(3600_000, Math.max(e.retryAfterMs || 0, prev ? prev * 2 : 5 * 60_000)) : 60_000;
+    const errText = limited ? `额度接口限速（HTTP 429），${fmtAgo(backoffMs)}后再查` : msg;
+    writeJsonAtomic(file, { ...cache, err: errText, errAt: now, backoffUntil: now + backoffMs, backoffMs: limited ? backoffMs : 0 });
+    return usageFallback(cli, cache, errText);
+  } finally {
+    fs.rmSync(lock, { recursive: true, force: true });
   }
 }
 

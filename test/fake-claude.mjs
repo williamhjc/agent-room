@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // 测试用的假 claude：按 claude -p --input-format stream-json --output-format stream-json --replay-user-messages 的协议说话。
 // 消息里的标记：[慢:秒] 模拟耗时（期间新来的消息会插进同一轮）· [后台:秒] 起一个后台任务，先结束一轮、做完再出一轮
-//              [崩溃] 进程直接退出 · [额度] 返回额度用完的错误
+//              [崩溃] 进程直接退出 · [额度] 返回额度用完的错误 · [子agent:N] 同时派 N 个子 agent（会跑 --settings 里的 hook）
+//              [找人:名字] 后台任务时的阶段性输出里 @ 这个人
 // 每次启动把命令行参数追加到 FAKE_CLAUDE_LOG（一行一个 JSON），退出时也记一行
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 
 const argv = process.argv.slice(2);
 if (argv.includes('--version')) {
@@ -22,6 +24,16 @@ const contentOf = (m) => (typeof m.message?.content === 'string' ? m.message.con
 const tasksIn = (texts) => [...new Set(texts.flatMap((t) => t.match(/任务[A-Z0-9]+/g) || []))];
 
 out({ type: 'system', subtype: 'init', model: 'claude-fake-opus', agents: ['worker'] });
+// --settings 里配置的 PreToolUse hook（连接器用它限制同时跑的子 agent 数）
+const si = argv.indexOf('--settings');
+const settings = si >= 0 ? JSON.parse(fs.readFileSync(argv[si + 1], 'utf8')) : {};
+function runHook(input) {
+  const h = settings.hooks?.PreToolUse?.find((x) => new RegExp(`^(${x.matcher})$`).test(input.tool_name))?.hooks?.[0];
+  if (!h) return { status: 0, stderr: '' };
+  const r = spawnSync(h.command, { shell: true, input: JSON.stringify(input), encoding: 'utf8' });
+  return { status: r.status, stderr: r.stderr || '' };
+}
+const running = [];
 const queue = [];
 let busy = false;
 let bg = 0;
@@ -54,8 +66,33 @@ async function turn() {
   const injected = queue.splice(0);
   injected.forEach(replay);
   texts.push(...injected.map(contentOf));
+  // [子agent:N] 同时派 N 个子 agent：像真 CLI 一样先跑 --settings 里的 PreToolUse hook，exit 2 就是被拒绝
+  const nAgents = Math.max(0, ...texts.map((t) => +(t.match(/\[子agent:(\d+)\]/)?.[1] || 0)));
+  if (nAgents) {
+    let ok = 0;
+    const reasons = [];
+    for (let i = 0; i < nAgents; i++) {
+      const id = `toolu_${crypto.randomUUID().slice(0, 8)}`;
+      const r = runHook({ tool_name: 'Agent', tool_use_id: id, tool_input: { subagent_type: 'worker' } });
+      if (r.status === 2) reasons.push(r.stderr.trim());
+      else {
+        ok++;
+        out({ type: 'system', subtype: 'task_started', task_id: `t_${id}`, tool_use_id: id, task_type: 'local_agent', subagent_type: 'worker' });
+        running.push(id);
+      }
+    }
+    await sleep(1000);
+    for (const id of running.splice(0)) out({ type: 'system', subtype: 'task_notification', task_id: `t_${id}`, tool_use_id: id, status: 'completed' });
+    out({ type: 'result', subtype: 'success', is_error: false, result: `子agent：成功 ${ok}，拒绝 ${reasons.length}${reasons[0] ? `（${reasons[0]}）` : ''}` });
+    busy = false;
+    if (queue.length) setImmediate(turn);
+    else maybeExit();
+    return;
+  }
   const bgSec = Math.max(0, ...texts.map((t) => +(t.match(/\[后台:(\d+(?:\.\d+)?)\]/)?.[1] || 0)));
   const done = tasksIn(texts).join('、');
+  // [找人:名字] 阶段性输出里 @ 某人
+  const who = texts.map((t) => t.match(/\[找人:([^\]]+)\]/)?.[1]).find(Boolean);
   if (bgSec) {
     bg++;
     out({ type: 'system', subtype: 'task_started', task_id: 'bg1', is_backgrounded: true, subagent_type: 'worker' });
@@ -67,7 +104,7 @@ async function turn() {
       out({ type: 'result', subtype: 'success', is_error: false, result: `后台完成：${done}` });
       maybeExit();
     }, bgSec * 1000);
-    out({ type: 'result', subtype: 'success', is_error: false, result: `后台跑着：${done}` });
+    out({ type: 'result', subtype: 'success', is_error: false, result: `后台跑着：${done}${who ? `，@${who} 你先把测试环境准备好` : ''}` });
   } else out({ type: 'result', subtype: 'success', is_error: false, result: `收到：${done}` });
   busy = false;
   if (queue.length) setImmediate(turn);

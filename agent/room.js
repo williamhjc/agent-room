@@ -76,7 +76,7 @@ async function reportUsage(c, force = false) {
   if (!['claude', 'codex'].includes(type)) return null;
   if (!force && Date.now() - (readState(conn).usageAt || 0) < 5 * 60_000) return null;
   updateState(conn, { usageAt: Date.now() });
-  const u = await fetchUsage(type);
+  const u = await fetchUsage(type, { maxAgeMs: force ? 60_000 : 4 * 60_000 }); // 本机几个项目共用一份缓存，避免被接口限速
   await c.request({ type: 'usage', usage: u }).catch(() => {});
   return u;
 }
@@ -362,6 +362,52 @@ function ensureWatcher() {
 }
 
 const watchCommands = {
+  /**
+   * Claude 的 PreToolUse hook（连接器通过 --settings 挂上）：同时跑的子 agent 不超过 AGENT_ROOM_MAX_AGENTS 个，
+   * 开多了这台机器会很卡。名额记在 AGENT_ROOM_AGENT_SLOTS 文件里，子 agent 结束时连接器负责释放。
+   * 超了就 exit 2：这次调用被拒绝，原因（stderr）会告诉模型。任何意外都放行（exit 0），不影响干活
+   */
+  async '_agent-gate'() {
+    const file = process.env.AGENT_ROOM_AGENT_SLOTS;
+    const max = parseInt(process.env.AGENT_ROOM_MAX_AGENTS || '0', 10);
+    if (!file || !(max > 0)) return;
+    let input = {};
+    try {
+      input = JSON.parse((await readStdin()) || '{}');
+    } catch {}
+    const id = input.tool_use_id || `x${Date.now()}`;
+    const lock = `${file}.lock`;
+    let locked = false;
+    for (let i = 0; i < 50 && !locked; i++) {
+      try {
+        fs.mkdirSync(lock);
+        locked = true;
+      } catch {
+        try {
+          if (Date.now() - fs.statSync(lock).mtimeMs > 10_000) fs.rmSync(lock, { recursive: true, force: true });
+        } catch {}
+        await sleep(100);
+      }
+    }
+    if (!locked) return;
+    try {
+      let slots = [];
+      try {
+        slots = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch {}
+      slots = slots.filter((s) => s && Date.now() - s.at < 3 * 3600_000 && s.id !== id);
+      if (slots.length >= max) {
+        process.stderr.write(`这台机器同时最多跑 ${max} 个子 agent（开多了整台机器会变慢），现在已经有 ${slots.length} 个在跑。等其中一个做完再派，或者这件事你自己直接做。`);
+        process.exitCode = 2;
+        return;
+      }
+      slots.push({ id, at: Date.now() });
+      fs.writeFileSync(file, JSON.stringify(slots));
+    } finally {
+      fs.rmSync(lock, { recursive: true, force: true });
+    }
+  },
+
   /** 再起一层就退出：监视进程不挂在 CLI 的进程树下，CLI 按进程树清理工具调用时不会把它一起杀掉 */
   async '_watch-launch'() {
     spawn(process.execPath, [ROOM_JS, '_watch', ...process.argv.slice(3)], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env }).unref();

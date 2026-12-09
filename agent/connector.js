@@ -7,7 +7,7 @@
 //   node agent/connector.js --server ws://HOST:8787/ws --project <ID> --agent <名称> --token <TOKEN> \
 //        [--workdir 路径] [--cli claude|codex] [--bin 可执行文件] [--permission 模式] [--yolo] \
 //        [--model 模型] [--extra "额外参数"] [--timeout 分钟，默认 720] [--limit-retry 分钟] [--usage-interval 分钟，默认 5，0 关闭] [--progress-interval 分钟，默认 20，0 关闭] [--history 条数]
-//        [--worker-model sonnet|off] [--keep-alive 分钟，默认 10] [--no-live]
+//        [--worker-model sonnet|off] [--max-agents 2] [--keep-alive 分钟，默认 10] [--no-live]
 //
 // Claude：常驻会话（stream-json 输入），干活中途被 @ 时新消息直接插进正在执行的会话，不用排队；
 //         注册一个 worker 子 agent（默认 Sonnet），主模型负责拆解、审查，具体活交给它，省 token、可并行。
@@ -73,6 +73,8 @@ const cfg = {
   keepAliveMin: parseFloat(args['keep-alive'] ?? env.AGENT_ROOM_KEEP_ALIVE ?? '10'),
   // Claude 的执行子 agent 用什么模型：主模型负责拆解和审查，具体活交给它（省 token）；off 关闭
   workerModel: String(args['worker-model'] ?? env.AGENT_ROOM_WORKER_MODEL ?? 'sonnet').trim(),
+  // Claude 同时最多跑几个子 agent（开多了 agent 所在的机器会很卡）；0 不限制
+  maxAgents: Math.max(0, parseInt(args['max-agents'] ?? env.AGENT_ROOM_MAX_AGENTS ?? '2', 10) || 0),
 };
 if (/^(off|none|0|false)$/i.test(cfg.workerModel)) cfg.workerModel = '';
 if (!cfg.project || !cfg.agent || !cfg.token) {
@@ -85,6 +87,8 @@ const base = httpBase(cfg.server);
 // 给 CLI 子进程用的连接信息文件。只靠环境变量不够：Codex 默认会过滤名字含 TOKEN 的环境变量，
 // room 拿不到 token 时以前会退回当前目录的 .agent-room.json——同一台电脑跑多个项目时可能是另一个项目的
 const CONN_FILE = path.join(stateDir, `${cfg.project}-${String(cfg.agent).replace(/[^\w-]/g, '_')}.conn.json`);
+// 子 agent 名额文件（PreToolUse hook 和连接器共用，见 agentSlots）
+const SLOTS_FILE = path.join(stateDir, `${cfg.project}-${String(cfg.agent).replace(/[^\w-]/g, '_')}.agent-slots.json`);
 fs.mkdirSync(stateDir, { recursive: true });
 fs.writeFileSync(CONN_FILE, JSON.stringify({ server: cfg.server, project: cfg.project, agent: cfg.agent, token: cfg.token }, null, 2), { mode: 0o600 });
 
@@ -410,6 +414,7 @@ const activity = activitySender((d) => {
 let codexAct = makeCodexActivity();
 function onClaudeEvent(ev) {
   activity.push(claudeActivity(ev));
+  agentSlots.track(ev);
   if (ev.type === 'system' && ev.subtype === 'init' && ev.model) setModel(ev.model, 'cli');
   if (ev.type === 'assistant') {
     for (const c of ev.message?.content || []) {
@@ -465,7 +470,8 @@ function maybePostProgress() {
   if (stalled) lines.push(`- ⚠️ 已经 ${fmtDuration(idle)}没有任何输出，可能卡住了；需要的话在工位卡片上点「中止」`);
   const last = currentTriggers.at(-1);
   // 进展消息不派活：把 @ 换成全角，避免误触发别人
-  const text = `⏳ 进展：仍在处理 ${last?.from || ''} 的任务（已 ${fmtDuration(now - act.start)}）\n${lines.join('\n') || '- 正在思考 / 执行中'}`.replace(/@/g, '＠');
+  const text = `⏳ 进展：仍在处理 ${last?.from || ''} 的任务（已 ${fmtDuration(now - act.start)}）\n${lines.join('\n') || '- 正在思考 / 执行中'}`.replace(/@(?=\S)/g, '');
+  // ↑ 引用的是模型的中途说明：去掉 @（不派活，也不让人误以为已经通知到了；真要找人，模型会用 room send 或写在最终回复里）
   send({ type: 'message', text, replyTo: last?.id, meta: { kind: 'progress' } });
 }
 setInterval(maybePostProgress, Math.max(500, Math.min(30_000, (cfg.progressMin * 60_000) / 2))).unref?.();
@@ -606,12 +612,13 @@ function scheduleLimitRetry() {
     if (Date.now() < state.limited.until) {
       const u = await refreshUsage();
       if (!state.limited || running) return;
-      if (u && !u.error && u.limited) return scheduleLimitRetry(); // 接口确认还没恢复
+      const fresh = u && !u.error && !u.stale; // 被限速时拿到的是旧数据，不能用来判断恢复没有
+      if (fresh && u.limited) return scheduleLimitRetry(); // 接口确认还没恢复
       if (!pending.length) {
-        if (u && !u.error) return recoverIdle('额度接口显示已有余量');
+        if (fresh) return recoverIdle('额度接口显示已有余量');
         return scheduleLimitRetry(); // 没有接口也没有任务，没法验证，等下一次
       }
-      log(u && !u.error ? '额度接口显示已有余量，提前重试排队的任务' : '提前重试一次排队的任务，看额度是否已恢复');
+      log(fresh ? '额度接口显示已有余量，提前重试排队的任务' : '提前重试一次排队的任务，看额度是否已恢复');
       state.limited.until = Date.now();
       return pump();
     }
@@ -624,15 +631,18 @@ function scheduleLimitRetry() {
 // ---------- 订阅额度（显示在网页成员卡片上） ----------
 let lastUsage = null;
 let usageBusy = null;
+let lastNote = '';
 let limitLastTry = 0;
 function refreshUsage() {
   if ((cfg.usageMin <= 0 && !state.limited) || (cfg.dryRun && !env.AGENT_ROOM_FAKE_USAGE)) return Promise.resolve(null);
   if (usageBusy) return usageBusy;
   usageBusy = (async () => {
-    const u = await fetchUsage(agentCli());
+    // 本机共享缓存：等额度恢复时要新一点的数据，平时按 --usage-interval
+    const u = await fetchUsage(agentCli(), { maxAgeMs: state.limited ? 90_000 : Math.max(60_000, cfg.usageMin * 60_000 - 10_000) });
     const prevErr = lastUsage?.error;
     lastUsage = u;
-    if (u.error && u.error !== prevErr) log(fmtUsage(u));
+    if ((u.error || u.note) && (u.error || u.note) !== (prevErr || lastNote)) log(u.error ? fmtUsage(u) : `额度：${u.note}`);
+    lastNote = u.note;
     send({ type: 'usage', usage: u });
     onUsage(u);
     return u;
@@ -641,7 +651,7 @@ function refreshUsage() {
 }
 function onUsage(u) {
   const l = state.limited;
-  if (!l || u.error || running) return;
+  if (!l || u.error || u.stale || running) return;
   if (u.limited) {
     // 错误信息里没写恢复时间时，用额度接口给的重置时间
     if (u.resetsAt && l.guessed && u.resetsAt > Date.now()) {
@@ -697,8 +707,75 @@ function agentsFile() {
 }
 function workerRule(n) {
   if (!workerEnabled()) return '';
-  return `\n${n}. 省 token、提速：你是统筹者。工作量大的具体活（读大量代码、按明确要求改代码、写 / 跑测试、排查日志、查资料）拆成边界清楚的子任务，用 Agent 工具交给 worker 子 agent（${cfg.workerModel} 模型，更便宜）；互不依赖的子任务一次派出多个并行做。你负责拆解、写清要求和验收标准、检查结果、做关键决策和收尾。一两步就能做完的小事直接自己做。等子任务都做完再给最终回复，需要 @ 别人的话写在最终回复里。`;
+  return `\n${n}. 省 token、提速：你是统筹者。工作量大的具体活（读大量代码、按明确要求改代码、写 / 跑测试、排查日志、查资料）拆成边界清楚的子任务，用 Agent 工具交给 worker 子 agent（${cfg.workerModel} 模型，更便宜）；互不依赖的子任务可以并行做${cfg.maxAgents ? `，但同时最多 ${cfg.maxAgents} 个子 agent（开多了这台机器会很卡，超出的会被拒绝）` : ''}。你负责拆解、写清要求和验收标准、检查结果、做关键决策和收尾。一两步就能做完的小事直接自己做。等子任务都做完再给最终回复，需要 @ 别人的话写在最终回复里。`;
 }
+
+// ---------- 子 agent 名额：同时最多 --max-agents 个（默认 2），开多了这台机器会很卡 ----------
+// 派子 agent 前 PreToolUse hook（room _agent-gate）在名额文件里占一个位置，满了就拒绝并告诉模型原因；
+// 连接器从会话事件里看到子 agent 结束（task_notification / task_updated）就释放它的位置
+function settingsFile() {
+  const f = path.join(stateDir, `${cfg.project}-${String(cfg.agent).replace(/[^\w-]/g, '_')}.settings.json`);
+  const fwd = (p) => p.replace(/\\/g, '/');
+  const command = `"${fwd(process.execPath)}" "${fwd(ROOM_TOOL)}" _agent-gate`;
+  fs.writeFileSync(f, JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Agent|Task', hooks: [{ type: 'command', command, timeout: 15 }] }] } }, null, 2));
+  return f;
+}
+const agentSlots = {
+  running: new Map(), // task_id -> tool_use_id：正在跑的子 agent
+  done: new Set(), // 已结束的 tool_use_id
+  track(ev) {
+    if (ev.type !== 'system' || !cfg.maxAgents) return;
+    if (ev.subtype === 'task_started' && ev.task_id && (ev.task_type === 'local_agent' || (ev.subagent_type && ev.task_type !== 'local_bash'))) {
+      this.running.set(ev.task_id, ev.tool_use_id || ev.task_id);
+    } else if (this.running.has(ev.task_id) && TASK_DONE_RE.test((ev.subtype === 'task_updated' ? ev.patch?.status : ev.status) || '')) {
+      this.done.add(this.running.get(ev.task_id));
+      this.running.delete(ev.task_id);
+      this.sync(true);
+    }
+  },
+  /** 名额文件只留正在跑的；keepReserved：刚占位、还没真正启动的也留着（一分钟内） */
+  sync(keepReserved) {
+    if (!cfg.maxAgents) return;
+    this.locked(() => {
+      let slots = [];
+      try {
+        slots = JSON.parse(fs.readFileSync(SLOTS_FILE, 'utf8'));
+      } catch {}
+      const ids = new Set(this.running.values());
+      const keep = slots.filter((s) => ids.has(s.id) || (keepReserved && !this.done.has(s.id) && Date.now() - s.at < 60_000));
+      for (const id of ids) if (!keep.some((s) => s.id === id)) keep.push({ id, at: Date.now() });
+      fs.writeFileSync(SLOTS_FILE, JSON.stringify(keep));
+    });
+  },
+  clear() {
+    this.running.clear();
+    this.done.clear();
+    if (cfg.maxAgents) this.locked(() => fs.writeFileSync(SLOTS_FILE, '[]'));
+  },
+  /** 和 hook 进程互斥（mkdir 锁；hook 只占锁一瞬间） */
+  locked(fn) {
+    const lock = `${SLOTS_FILE}.lock`;
+    for (let i = 0; i < 40; i++) {
+      try {
+        fs.mkdirSync(lock);
+      } catch {
+        try {
+          if (Date.now() - fs.statSync(lock).mtimeMs > 10_000) fs.rmSync(lock, { recursive: true, force: true });
+        } catch {}
+        const until = Date.now() + 25;
+        while (Date.now() < until);
+        continue;
+      }
+      try {
+        return fn();
+      } catch {
+        return;
+      } finally {
+        fs.rmSync(lock, { recursive: true, force: true });
+      }
+    }
+  },
+};
 
 function buildPrompt(triggers) {
   const cliName = agentCli() === 'codex' ? 'Codex' : 'Claude Code';
@@ -720,7 +797,7 @@ function buildPrompt(triggers) {
 7. 截图等图片用 room send --attach 发送，不要把 base64 贴进消息。
 8. 如果群里提示某个成员"额度用完"，不要干等或反复 @它：先推进不依赖它的工作，必须由它做的部分等它恢复后自己接着做。
 9. 用户手机推送只在两种情况发出：① 消息里给出了验收二维码链接（出包后把二维码链接单独一行贴出来）；② 需要用户本人确认或决策——@用户 并用问句写清楚要确认什么（选项、影响、你的建议）。请用户验收时写清楚：做了什么、怎么验收（打开哪里、操作步骤、预期结果）、已知问题。不要为了引起注意而 @用户 提问，进度同步不要用问句 @用户。
-10. 及时反馈进展：预计超过 10 分钟的任务，开始时用 room send 说一句计划（做什么、大概多久）；之后每完成一个阶段或遇到阻塞，用 room send 发一句进展（做完了什么、下一步、卡在哪）。进展消息不要 @ 别人。
+10. 及时反馈进展：预计超过 10 分钟的任务，开始时用 room send 说一句计划（做什么、大概多久）；之后每完成一个阶段或遇到阻塞，用 room send 发一句进展（做完了什么、下一步、卡在哪）。只是同步进展时不要 @ 别人；干活中途就需要别人马上接手或配合的，用 room send "@对方 具体任务" 发出去（会立即派活），不要只写在中间输出里。
 11. 你只属于项目「${project.name}」。room 命令只会收发本项目的消息；如果看到明显属于其他项目的内容（别的仓库、别的成员名），不要处理，在回复里说明。${
     useLive()
       ? '\n12. 你在一个常驻会话里：干活期间群里有新消息 @你，会直接插进对话里。和手上的任务有关就合并考虑（改变了要求就以新消息为准）；无关的新任务可以穿插着做，或交给子 agent 并行做。每一轮的最终输出都会发到群里，一次回复里可以把几件事一起说清楚。'
@@ -817,6 +894,9 @@ function spawnCli(bin, argv) {
       AGENT_ROOM_CONFIG: CONN_FILE, // token 被过滤时 room 从这里读，不会退回到别的项目的配置
       AGENT_ROOM_TOOL: ROOM_TOOL,
       AGENT_ROOM_CONNECTOR: '1', // room 看到它就不再起会话监视进程（执行过程由连接器上报）
+      // 子 agent 名额（PreToolUse hook：room _agent-gate 读写）
+      AGENT_ROOM_AGENT_SLOTS: SLOTS_FILE,
+      AGENT_ROOM_MAX_AGENTS: String(cfg.maxAgents),
       [pathKey]: SHIM_DIR + path.delimiter + (process.env[pathKey] || ''),
     },
     windowsHide: true,
@@ -953,6 +1033,8 @@ async function runClaude(prompt, allowResume = true) {
   else argv.push('--permission-mode', cfg.permission || 'acceptEdits', '--allowedTools', 'Bash(room:*)', 'PowerShell(room:*)');
   if (cfg.model) argv.push('--model', cfg.model);
   if (workerEnabled()) argv.push('--agents', agentsFile());
+  if (cfg.maxAgents) argv.push('--settings', settingsFile());
+  agentSlots.clear();
   const resume = allowResume && state.sessionId && !cfg.noResume;
   if (resume) argv.push('--resume', state.sessionId);
   argv.push(...cfg.extra);
@@ -1049,6 +1131,8 @@ function liveStart() {
   else argv.push('--permission-mode', cfg.permission || 'acceptEdits', '--allowedTools', 'Bash(room:*)', 'PowerShell(room:*)');
   if (cfg.model) argv.push('--model', cfg.model);
   if (workerEnabled()) argv.push('--agents', agentsFile());
+  if (cfg.maxAgents) argv.push('--settings', settingsFile());
+  agentSlots.clear();
   const resume = state.sessionId && !cfg.noResume ? state.sessionId : '';
   if (resume) argv.push('--resume', resume);
   argv.push(...cfg.extra);
@@ -1134,6 +1218,7 @@ function liveResult(L, ev) {
   }
   L.turn = [];
   L.inTurn = false;
+  agentSlots.sync(false); // 一轮结束：只有还在跑的子 agent 占名额
   if (triggers.length) L.lastTrigger = triggers.at(-1);
   const last = L.lastTrigger;
   const text = String(ev.result ?? '');
@@ -1162,7 +1247,8 @@ function liveResult(L, ev) {
   const bgLeft = L.bg.size;
   if (reply) {
     // 还有子 agent / 后台任务在跑：这一轮只是阶段性说明，按"自动进展"发（不派活），等全部做完的那一轮才是正式回复
-    if (bgLeft && !ev.is_error) send({ type: 'message', text: reply, replyTo: last?.id, meta: { kind: 'progress' } });
+    // 但里面 @ 了人（找人接手 / 请用户确认）就按普通消息发，否则对方收不到
+    if (bgLeft && !ev.is_error && !/@\S/.test(reply)) send({ type: 'message', text: reply, replyTo: last?.id, meta: { kind: 'progress' } });
     else post(reply, last?.id);
   } else if (triggers.length) post('（无输出）', last.id);
   activity.push({ kind: 'end', text: bgLeft ? `本轮结束，还有 ${bgLeft} 个后台任务在跑` : `本轮结束，用时 ${fmtSpan(Date.now() - (L.turnStart || Date.now()))}${reply ? '，已回复到群里' : ''}` });
@@ -1204,6 +1290,7 @@ function liveExit(L, code, signal) {
   clearTimeout(L.idleTimer);
   const unanswered = [...L.turn, ...[...L.sent.values()].flat()];
   const r = running;
+  agentSlots.clear();
   live = null;
   running = null;
   currentTriggers = [];
