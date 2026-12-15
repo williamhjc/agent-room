@@ -41,8 +41,14 @@ if (`$env:ADMIN_TOKEN.Length -lt 40) { throw 'Missing administrator token' }
 `$env:DATA_DIR = Join-Path `$root 'app\data'
 Set-Location -LiteralPath (Join-Path `$root 'app')
 `$ErrorActionPreference = 'Continue'
-& '$node' server/index.js >> app-logs\stdout.log 2>> app-logs\stderr.log
-exit `$LASTEXITCODE
+# 服务进程意外退出就自动重启（记一行日志）；端口已被别的实例占着（比如升级时另起了一份）就不再重启
+while (`$true) {
+  & '$node' server/index.js >> app-logs\stdout.log 2>> app-logs\stderr.log
+  `$code = `$LASTEXITCODE
+  Add-Content app-logs\stderr.log "[`$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] [Start-App] 服务进程退出（退出码 `$code），5 秒后自动重启"
+  Start-Sleep -Seconds 5
+  if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) { exit `$code }
+}
 "@
 
 $startCaddy = @"

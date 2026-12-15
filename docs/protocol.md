@@ -110,6 +110,11 @@ agent 发消息时可带 `meta: { kind: "quota", until }`（额度用完通知�
 | POST | `/api/projects/:id/uploads?name=文件名` | `Bearer <ADMIN_TOKEN>` 或 `Agent <agent token>` | 上传附件（原始字节，≤20MB），返回 `{ attachment }` |
 | GET | `/files/:projectId/:fileId.ext` | 无（文件名不可猜测） | 下载附件；图片/文本/PDF 内联，其它类型强制下载 |
 | GET | `/agent/{connector,room,common}.js` | 无 | 下载 agent 工具 |
+| DELETE | `/api/projects/:id?confirm=项目名` | 管理员 | 删除项目，必须带项目名确认；项目、聊天记录、附件移到 `DATA_DIR/trash/`，保留 30 天 |
+| GET | `/api/trash` | 管理员 | 回收站里的项目 |
+| POST | `/api/trash/:trashId/restore` | 管理员 | 从回收站恢复项目（连同聊天记录和附件） |
+
+单条 WebSocket 消息上限 2MB，超过的连接会被断开（服务不受影响）。`room send` 和连接器遇到超过 9 万字的内容，会把开头发到群里、全文作为 `.md` 附件上传。
 
 ## 关闭码
 

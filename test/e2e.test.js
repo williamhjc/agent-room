@@ -703,3 +703,68 @@ test('子 agent 名额：Claude 同时最多 2 个子 agent，超出的被拒绝
   await waitFor(() => user.presence.find((a) => a.name === 'Bob' && a.pending >= 1));
   user.ws.close();
 });
+
+test('稳定性：超大的 WebSocket 消息只断开这条连接，服务不会崩；room send 超长内容自动转成附件', async () => {
+  const { project, tok } = await newProject([{ name: 'Alice', type: 'claude', role: '开发' }]);
+  const user = await userClient(project.id);
+  await waitFor(() => user.presence.length);
+  // 3MB 的消息超过服务端单条上限：这条连接被断开
+  const big = await userClient(project.id, '老板2');
+  big.say('x'.repeat(3 * 1024 * 1024));
+  await waitFor(() => big.closeCode !== null, 5000);
+  // 服务还活着，其他连接照常收消息
+  assert.ok((await fetch(BASE + '/healthz')).ok);
+  user.say('服务还在吗');
+  await waitFor(() => user.msgs.find((m) => m.text === '服务还在吗'));
+
+  // room send 超长内容：群里放开头，全文作为附件
+  const long = '日志行\n'.repeat(30000); // 约 12 万字
+  const dir = path.join(tmp, 'longsend');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'long.txt'), long);
+  const p = start(['agent/room.js', 'send', '--file', path.join(dir, 'long.txt')], roomEnv(project, 'Alice', tok.Alice));
+  assert.equal(await exited(p), 0);
+  const m = await waitFor(() => user.msgs.find((x) => x.from === 'Alice'));
+  assert.ok(m.text.length < 10000);
+  assert.match(m.text, /已作为附件「消息全文\.md」发送/);
+  assert.equal(m.attachments?.[0]?.name, '消息全文.md');
+  const body = await fetch(BASE + m.attachments[0].url).then((r) => r.text());
+  assert.equal(body, long.trim()); // room send 会去掉首尾空白
+  user.ws.close();
+});
+
+test('防误删：移除一个 agent 不影响项目；删除项目要输入项目名确认，删除后进回收站，可以连同聊天记录恢复', async () => {
+  const { project } = await newProject([
+    { name: 'Alice', type: 'claude', role: '开发' },
+    { name: 'Bob', type: 'codex', role: '测试' },
+  ]);
+  const user = await userClient(project.id);
+  user.say('一条要保留的消息');
+  await waitFor(() => user.msgs.find((m) => m.text === '一条要保留的消息'));
+
+  // 只移除 Bob：项目还在，群里有说明
+  const r1 = await api(`/api/projects/${project.id}`, { method: 'PATCH', body: { agents: [{ name: 'Alice', type: 'claude', role: '开发' }] } });
+  assert.deepEqual(r1.project.agents.map((a) => a.name), ['Alice']);
+  await waitFor(() => user.msgs.find((m) => m.fromType === 'system' && /成员移出分工：Bob/.test(m.text)));
+  assert.ok((await api(`/api/projects/${project.id}`)).project);
+
+  // 不带项目名确认：拒绝删除
+  const bad = await api(`/api/projects/${project.id}`, { method: 'DELETE' });
+  assert.match(bad.error, /输入项目名确认/);
+  assert.ok((await api(`/api/projects/${project.id}`)).project, '项目还在');
+
+  // 带上项目名：删除，进回收站
+  const ok = await api(`/api/projects/${project.id}?confirm=${encodeURIComponent(project.name)}`, { method: 'DELETE' });
+  assert.equal(ok.ok, true);
+  assert.match((await api(`/api/projects/${project.id}`)).error, /不存在/);
+  const { trash } = await api('/api/trash');
+  const t = trash.find((x) => x.id === project.id);
+  assert.ok(t && t.messageCount >= 2);
+
+  // 恢复：项目和聊天记录都回来了
+  const restored = await api(`/api/trash/${t.trashId}/restore`, { method: 'POST' });
+  assert.equal(restored.project.id, project.id);
+  const { messages } = await api(`/api/projects/${project.id}/messages`);
+  assert.ok(messages.some((m) => m.text === '一条要保留的消息'));
+  assert.ok(!(await api('/api/trash')).trash.some((x) => x.id === project.id), '恢复后从回收站移除');
+});

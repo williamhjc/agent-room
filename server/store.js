@@ -99,12 +99,69 @@ export class Store {
     return p;
   }
 
+  // ---------- 删除项目：先放进回收站（DATA_DIR/trash/<项目id>-<时间>/），30 天内可以恢复 ----------
+  trashDir() {
+    return path.join(this.dataDir, 'trash');
+  }
+
   deleteProject(id) {
+    const p = this.projects.get(id);
+    if (!p) return;
+    const dir = path.join(this.trashDir(), `${id}-${Date.now()}`);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ ...p, deletedAt: Date.now(), messageCount: this.getMessages(id).length }, null, 2));
+    moveSync(this.msgFile(id), path.join(dir, 'messages.jsonl'));
+    moveSync(this.uploadDir(id), path.join(dir, 'uploads'));
     this.projects.delete(id);
     this.messages.delete(id);
     this.saveProjects();
-    fs.rmSync(this.msgFile(id), { force: true });
-    fs.rmSync(this.uploadDir(id), { recursive: true, force: true });
+    this.purgeTrash();
+  }
+
+  /** 回收站里的项目（新的在前） */
+  listTrash() {
+    let dirs = [];
+    try {
+      dirs = fs.readdirSync(this.trashDir());
+    } catch {
+      return [];
+    }
+    const out = [];
+    for (const d of dirs) {
+      try {
+        const p = JSON.parse(fs.readFileSync(path.join(this.trashDir(), d, 'project.json'), 'utf8'));
+        out.push({ trashId: d, id: p.id, name: p.name, agents: p.agents.map((a) => a.name), deletedAt: p.deletedAt, messageCount: p.messageCount || 0 });
+      } catch {}
+    }
+    return out.sort((a, b) => b.deletedAt - a.deletedAt);
+  }
+
+  restoreProject(trashId) {
+    if (!/^[\w-]+$/.test(String(trashId))) throw new Error('回收站里没有这个项目');
+    const dir = path.join(this.trashDir(), trashId);
+    let p;
+    try {
+      p = JSON.parse(fs.readFileSync(path.join(dir, 'project.json'), 'utf8'));
+    } catch {
+      throw new Error('回收站里没有这个项目');
+    }
+    if (this.projects.has(p.id)) throw new Error(`项目「${p.name}」已经存在，不能重复恢复`);
+    delete p.deletedAt;
+    delete p.messageCount;
+    moveSync(path.join(dir, 'messages.jsonl'), this.msgFile(p.id));
+    moveSync(path.join(dir, 'uploads'), this.uploadDir(p.id));
+    this.projects.set(p.id, p);
+    this.messages.delete(p.id);
+    this.saveProjects();
+    fs.rmSync(dir, { recursive: true, force: true });
+    return p;
+  }
+
+  /** 回收站只留 30 天 */
+  purgeTrash(keepMs = 30 * 86400_000) {
+    for (const t of this.listTrash()) {
+      if (Date.now() - t.deletedAt > keepMs) fs.rmSync(path.join(this.trashDir(), t.trashId), { recursive: true, force: true });
+    }
   }
 
   uploadDir(id) {
@@ -165,6 +222,18 @@ export function normBarkUrl(v) {
 }
 function normSound(v) {
   return String(v || 'birdsong').trim().replace(/[^\w.-]/g, '').slice(0, 40) || 'birdsong';
+}
+
+/** 移动文件 / 目录（不存在就跳过）；跨盘或被占用时退回到复制再删除 */
+function moveSync(from, to) {
+  if (!fs.existsSync(from)) return;
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  try {
+    fs.renameSync(from, to);
+  } catch {
+    fs.cpSync(from, to, { recursive: true });
+    fs.rmSync(from, { recursive: true, force: true });
+  }
 }
 
 function clampInt(v, min, max, def) {

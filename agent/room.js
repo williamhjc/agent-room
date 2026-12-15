@@ -40,6 +40,7 @@ import {
   claudeActivity,
   makeCodexActivity,
   activitySender,
+  longTextToAttachment,
 } from './common.js';
 
 const argv = process.argv.slice(2);
@@ -224,6 +225,10 @@ const commands = {
     const attachments = [];
     for (const f of args.attach || []) attachments.push(await uploadFile(conn, f));
     if (!text && !attachments.length) die('消息为空：room send "内容" 或 --attach 文件');
+    // 太长的内容（大段日志之类）：群里放开头，全文作为附件
+    const long = await longTextToAttachment(conn, text, '消息全文.md');
+    text = long.text;
+    attachments.push(...long.attachments);
     const st = readState(conn);
     const replyTo = args.reply && args.reply !== true ? args.reply : st.lastTrigger;
     const c = await connectAgent(conn, { mode: 'tool', historyLimit: 1 });

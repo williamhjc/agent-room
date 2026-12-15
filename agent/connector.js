@@ -38,6 +38,8 @@ import {
   claudeActivity,
   makeCodexActivity,
   activitySender,
+  MAX_MSG_CHARS,
+  longTextToAttachment,
 } from './common.js';
 
 const ROOM_TOOL = path.join(path.dirname(fileURLToPath(import.meta.url)), 'room.js');
@@ -299,8 +301,11 @@ function isForMe(m) {
   return m.from !== cfg.agent && Array.isArray(m.dispatch) && m.dispatch.includes(cfg.agent);
 }
 
-function post(text, replyTo) {
-  send({ type: 'message', text, replyTo });
+/** 发到群里；太长的回复正文只放开头，全文作为附件上传（单条消息过大会被服务端断开连接） */
+function post(text, replyTo, meta) {
+  const msg = { type: 'message', text, replyTo, ...(meta ? { meta } : {}) };
+  if (text.length <= MAX_MSG_CHARS) return send(msg);
+  longTextToAttachment(cfg, text, '回复全文.md').then((r) => send({ ...msg, text: r.text, attachments: r.attachments }));
 }
 
 // ---------- 任务处理 ----------
@@ -1248,7 +1253,7 @@ function liveResult(L, ev) {
   if (reply) {
     // 还有子 agent / 后台任务在跑：这一轮只是阶段性说明，按"自动进展"发（不派活），等全部做完的那一轮才是正式回复
     // 但里面 @ 了人（找人接手 / 请用户确认）就按普通消息发，否则对方收不到
-    if (bgLeft && !ev.is_error && !/@\S/.test(reply)) send({ type: 'message', text: reply, replyTo: last?.id, meta: { kind: 'progress' } });
+    if (bgLeft && !ev.is_error && !/@\S/.test(reply)) post(reply, last?.id, { kind: 'progress' });
     else post(reply, last?.id);
   } else if (triggers.length) post('（无输出）', last.id);
   activity.push({ kind: 'end', text: bgLeft ? `本轮结束，还有 ${bgLeft} 个后台任务在跑` : `本轮结束，用时 ${fmtSpan(Date.now() - (L.turnStart || Date.now()))}${reply ? '，已回复到群里' : ''}` });

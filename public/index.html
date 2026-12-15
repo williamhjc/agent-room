@@ -37,6 +37,7 @@
       <div class="side-title">项目</div>
       <nav id="projectList" class="project-list"></nav>
       <div class="side-foot">
+        <button class="btn sm block" id="btnTrash" title="删除的项目保留 30 天，可以恢复">🗑 最近删除</button>
         <label class="muted small">我的昵称</label>
         <input id="userName" class="input sm" maxlength="32" />
       </div>
@@ -89,7 +90,6 @@
       <div id="memberList"></div>
       <div class="members-actions">
         <button class="btn sm block" id="btnEdit">编辑项目 / 分工</button>
-        <button class="btn sm block danger-text" id="btnDelete">删除项目</button>
       </div>
     </aside>
   </div>
@@ -133,10 +133,21 @@
       <button type="button" class="btn sm" id="btnAddRole">＋ 添加 agent</button>
       <p class="error" id="formError"></p>
       <div class="dlg-actions">
+        <!-- 删除项目放在编辑对话框里、离 agent 卡片远一点，并且要输入项目名确认（删除后进回收站，30 天内可恢复） -->
+        <button type="button" class="btn danger-text hidden" id="btnDelete">删除项目…</button>
+        <span class="spacer"></span>
         <button type="button" class="btn" id="btnCancel">取消</button>
         <button type="submit" class="btn primary" id="btnSave">创建</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- 回收站：最近删除的项目 -->
+  <dialog id="trashDialog" class="dialog">
+    <h2>最近删除的项目</h2>
+    <p class="muted small">删除的项目（含聊天记录和附件）在回收站保留 30 天，可以恢复。</p>
+    <div id="trashList"></div>
+    <div class="dlg-actions"><button type="button" class="btn" id="btnTrashClose">关闭</button></div>
   </dialog>
 
   <!-- 连接命令 -->

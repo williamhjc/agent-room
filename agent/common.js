@@ -284,9 +284,8 @@ export function connectAgent(conn, { mode = 'tool', historyLimit = 100, onMessag
 }
 
 // ---------- 上传附件 ----------
-export async function uploadFile(conn, filePath) {
+export async function uploadFile(conn, filePath, name = path.basename(filePath)) {
   const buf = fs.readFileSync(filePath);
-  const name = path.basename(filePath);
   const res = await fetch(`${httpBase(conn.server)}/api/projects/${conn.project}/uploads?name=${encodeURIComponent(name)}`, {
     method: 'POST',
     headers: { Authorization: `Agent ${conn.token}`, 'Content-Type': 'application/octet-stream' },
@@ -295,6 +294,25 @@ export async function uploadFile(conn, filePath) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`上传 ${name} 失败：${data.error || res.status}`);
   return data.attachment;
+}
+
+/**
+ * 太长的消息（超过 MAX_MSG_CHARS 字）：群里只放开头，全文作为 .md 附件上传。
+ * 服务端单条 WebSocket 消息有大小上限，超了连接会被断开；而且群里也没法看那么长的消息
+ */
+export const MAX_MSG_CHARS = 90_000;
+export async function longTextToAttachment(conn, text, name = '全文.md') {
+  if (text.length <= MAX_MSG_CHARS) return { text, attachments: [] };
+  const tmp = path.join(os.tmpdir(), `agent-room-${process.pid}-${Date.now()}.md`);
+  try {
+    fs.writeFileSync(tmp, text);
+    const att = await uploadFile(conn, tmp, name);
+    return { text: `${text.slice(0, 4000)}\n\n…（全文 ${text.length} 字太长，已作为附件「${name}」发送）`, attachments: [att] };
+  } catch {
+    return { text: `${text.slice(0, MAX_MSG_CHARS)}\n\n…（全文 ${text.length} 字太长，已截断）`, attachments: [] };
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 // ---------- 模型额度用完 / 限流识别 ----------
@@ -983,7 +1001,7 @@ export function activitySender(send, { interval = 800 } = {}) {
     push(evs) {
       for (const e of [].concat(evs || [])) {
         if (!e || !ACTIVITY_KINDS.includes(e.kind)) continue;
-        buf.push({ ts: e.ts || Date.now(), kind: e.kind, text: String(e.text ?? '') });
+        buf.push({ ts: e.ts || Date.now(), kind: e.kind, text: clip(e.text, 2000) }); // 单条限长，一批最多 100 条
       }
       if (buf.length && !timer) timer = setTimeout(flush, interval);
     },

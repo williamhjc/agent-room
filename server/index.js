@@ -20,6 +20,8 @@ const ACK_CHECK_MS = parseInt(process.env.ACK_CHECK_MS || '5000', 10);
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const MAX_TEXT = 100_000;
 const MAX_UPLOAD = 20 * 1024 * 1024;
+// 单条 WebSocket 消息上限。超长内容应该作为附件上传（room / 连接器会自动这么做），超过的连接会被断开
+const MAX_WS_PAYLOAD = 2 * 1024 * 1024;
 const SESSION_WORKING_TTL = 3600_000; // 会话模式下"工作中"状态的最长保留时间（每次 room 命令都会续期）
 const WAIT_GRACE_MS = 150_000; // room wait 断开后多久内仍算"在监听"
 // 连接器 / 会话监视进程断开多久还没回来，就在群里说一声"失去联系"（网络抖一下马上重连的不提示）
@@ -28,6 +30,11 @@ const ACTIVITY_KEEP = 300; // 每个 agent 在内存里保留多少条执行过�
 const ACTIVITY_KINDS = new Set(['think', 'say', 'tool', 'out', 'err', 'input', 'sys', 'end']);
 
 const store = new Store(DATA_DIR);
+
+// 带时间的错误日志；兜底：意外的异常只记录，不让整个服务挂掉（所有项目、所有 agent 都在这一个进程里）
+const logErr = (...a) => console.error(`[${new Date().toLocaleString('zh-CN', { hour12: false })}] [agent-room]`, ...a);
+process.on('uncaughtException', (e) => logErr('未处理的异常（服务继续运行）：', e?.stack || e));
+process.on('unhandledRejection', (e) => logErr('未处理的 Promise 拒绝（服务继续运行）：', e?.stack || e));
 
 // ---------- 工具 ----------
 function safeEqual(a, b) {
@@ -650,6 +657,21 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { authRequired: !!ADMIN_TOKEN, publicUrl: process.env.PUBLIC_URL || '' });
   }
   if (parts[1] === 'bark-test' && req.method === 'POST') return barkTest(req, res);
+  if (parts[1] === 'trash') {
+    // 回收站：GET /api/trash 列出最近删除的项目；POST /api/trash/<trashId>/restore 恢复
+    if (!authOf(req, null)?.admin) return sendJson(res, 401, { error: '未授权：请输入正确的访问令牌' });
+    if (!parts[2] && req.method === 'GET') return sendJson(res, 200, { trash: store.listTrash() });
+    if (parts[3] === 'restore' && req.method === 'POST') {
+      try {
+        const p = store.restoreProject(parts[2]);
+        systemMessage(p.id, `项目「${p.name}」已从回收站恢复。`);
+        return sendJson(res, 200, { project: p });
+      } catch (e) {
+        return sendJson(res, 400, { error: e.message });
+      }
+    }
+    return sendJson(res, 404, { error: 'not found' });
+  }
   if (parts[1] !== 'projects') return sendJson(res, 404, { error: 'not found' });
   const id = parts[2];
   const p = id ? store.getProject(id) : null;
@@ -718,9 +740,13 @@ async function handleApi(req, res, url) {
       }
       const added = updated.agents.filter((a) => !before.has(a.name));
       if (added.length) systemMessage(id, `新成员加入分工：${added.map((a) => '@' + a.name).join('、')}`);
+      const removed = [...before].filter((n) => !updated.agents.some((a) => a.name === n));
+      if (removed.length) systemMessage(id, `成员移出分工：${removed.join('、')}（它们的连接已断开，聊天记录保留）`);
       return sendJson(res, 200, { project: updated });
     }
     if (req.method === 'DELETE') {
+      // 防误删：必须带上项目名确认（?confirm=项目名）。删除后进回收站，30 天内可以恢复
+      if (url.searchParams.get('confirm') !== p.name) return sendJson(res, 400, { error: '删除项目需要输入项目名确认' });
       const r = room(id);
       for (const st of r.agents.values()) for (const ws of st.conns) ws.close(4004, 'project deleted');
       for (const ws of r.users) ws.close(4004, 'project deleted');
@@ -761,11 +787,20 @@ const server = http.createServer(async (req, res) => {
 
 // ---------- WebSocket ----------
 // 协议见 docs/protocol.md
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 2 * 1024 * 1024 });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_WS_PAYLOAD });
+wss.on('error', (e) => logErr('WebSocket 服务出错：', e.message));
 
 wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.on('pong', () => (ws.isAlive = true));
+  // 单条连接出错（例如发来超过 maxPayload 的消息）：只断开这一条。没有这个监听，ws 的 error 事件没人接，整个服务会崩
+  ws.on('error', (e) => {
+    const who = ws.ctx ? `${ws.ctx.projectId}/${ws.ctx.kind === 'agent' ? ws.ctx.agent : ws.ctx.name}` : req.socket.remoteAddress;
+    logErr(`连接 ${who} 出错，已断开：${e.message}`);
+    try {
+      ws.terminate();
+    } catch {}
+  });
   ws.ctx = null;
   const send = (d) => ws.readyState === 1 && ws.send(JSON.stringify(d));
   const helloTimer = setTimeout(() => !ws.ctx && ws.close(4001, 'hello timeout'), 10_000);

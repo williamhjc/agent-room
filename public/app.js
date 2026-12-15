@@ -586,7 +586,8 @@ function renderMembers() {
       <button class="btn xs" data-act="at" data-name="${esc(a.name)}">@它</button>
       <button class="btn xs" data-act="connect" data-name="${esc(a.name)}">接入方式</button>
       ${(st.status === 'working' || st.status === 'quota') && st.mode === 'connector' ? `<button class="btn xs danger-text" data-act="cancel" data-name="${esc(a.name)}" title="${st.status === 'quota' ? '清空等额度恢复的排队任务' : '中止当前任务'}">${st.status === 'quota' ? '清空排队' : '中止'}</button>` : ''}
-      ${st.mode === 'connector' && st.listening ? `<button class="btn xs" data-act="reset" data-name="${esc(a.name)}" title="清空该 agent 的 CLI 会话上下文">重置会话</button>` : ''}`;
+      ${st.mode === 'connector' && st.listening ? `<button class="btn xs" data-act="reset" data-name="${esc(a.name)}" title="清空该 agent 的 CLI 会话上下文">重置会话</button>` : ''}
+      <button class="btn xs danger-text" data-act="remove" data-name="${esc(a.name)}" title="把这个 agent 移出项目（只移除它，项目和聊天记录保留）">移除</button>`;
   }
   updateAges();
 }
@@ -669,6 +670,7 @@ $('#memberList').addEventListener('click', (e) => {
     return;
   }
   const name = b.dataset.name;
+  if (b.dataset.act === 'remove') return removeAgent(name);
   if (b.dataset.act === 'at') insertMention(name);
   if (b.dataset.act === 'connect') showConnect(name);
   if (b.dataset.act === 'cancel' || b.dataset.act === 'reset') {
@@ -677,6 +679,23 @@ $('#memberList').addEventListener('click', (e) => {
     toast('指令已发送');
   }
 });
+
+/** 只把一个 agent 移出项目（项目、其他 agent 和聊天记录都保留） */
+async function removeAgent(name) {
+  const p = S.current;
+  if (p.agents.length <= 1) return toast('项目里至少要保留一个 agent；要删除整个项目请到「编辑项目」里操作');
+  if (!confirm(`把 @${name} 移出项目「${p.name}」？\n\n只移除这个 agent：它的连接会断开，项目、其他 agent 和聊天记录都保留。`)) return;
+  try {
+    const { project } = await api(`/api/projects/${p.id}`, { method: 'PATCH', body: { agents: p.agents.filter((a) => a.name !== name).map(({ name, type, role }) => ({ name, type, role })) } });
+    S.current = project;
+    renderHeader();
+    renderMembers();
+    renderChips();
+    toast(`已移除 @${name}`);
+  } catch (e) {
+    toast(e.message);
+  }
+}
 
 function renderChips() {
   const names = S.current.agents.map((a) => a.name);
@@ -901,6 +920,13 @@ function sendMsg() {
   const attachments = S.attachments.map((a) => a.att);
   if (!text && !attachments.length) return;
   if (!S.ws || S.ws.readyState !== 1) return toast('未连接到服务器');
+  // 太长的内容（大段日志之类）转成附件：单条消息过大会被服务端断开连接
+  if (text.length > 90_000) {
+    addFiles([new File([text], `消息全文-${Date.now()}.md`, { type: 'text/markdown' })]);
+    input.value = `${text.slice(0, 2000)}\n\n…（全文 ${text.length} 字，见附件）`;
+    autosize();
+    return toast('内容太长，已转成附件，上传完成后再点发送');
+  }
   S.ws.send(JSON.stringify({ type: 'message', text, attachments }));
   input.value = '';
   S.attachments = [];
@@ -1040,6 +1066,7 @@ function openProjectDialog(project) {
   f.reset();
   $('#formError').textContent = '';
   $('#dlgTitle').textContent = project ? '编辑项目' : '新建项目';
+  $('#btnDelete').classList.toggle('hidden', !project);
   $('#btnSave').textContent = project ? '保存' : '创建';
   f.name.value = project?.name || '';
   f.description.value = project?.description || '';
@@ -1117,13 +1144,62 @@ $('#projectForm').addEventListener('submit', async (e) => {
 $('#btnNew').onclick = () => openProjectDialog();
 $('#btnNew2').onclick = () => openProjectDialog();
 $('#btnEdit').onclick = () => openProjectDialog(S.current);
+// 删除整个项目：只在「编辑项目」对话框里，必须输入项目名确认；删除后进回收站，30 天内可恢复
 $('#btnDelete').onclick = async () => {
-  if (!confirm(`确定删除项目「${S.current.name}」及全部聊天记录吗？此操作不可恢复。`)) return;
-  await api(`/api/projects/${S.current.id}`, { method: 'DELETE' });
+  const p = S.editing;
+  if (!p) return;
+  const typed = prompt(`删除整个项目「${p.name}」（所有 agent 和聊天记录）？\n\n只想移除某个 agent 的话，取消后在 agent 卡片上点「移除」。\n确认删除项目请输入项目名：`);
+  if (typed === null) return;
+  if (typed.trim() !== p.name) return toast('项目名不对，没有删除');
+  try {
+    await api(`/api/projects/${p.id}?confirm=${encodeURIComponent(p.name)}`, { method: 'DELETE' });
+  } catch (e) {
+    return toast(e.message);
+  }
+  $('#projectDialog').close();
   closeWs();
   location.hash = '';
   await loadProjects();
+  toast(`已删除「${p.name}」，可以在左下角「最近删除」里恢复`);
 };
+
+// 回收站
+async function showTrash() {
+  const box = $('#trashList');
+  box.innerHTML = '<p class="muted small">加载中…</p>';
+  $('#trashDialog').showModal();
+  try {
+    const { trash } = await api('/api/trash');
+    box.innerHTML =
+      trash
+        .map(
+          (t) => `<div class="trash-item">
+            <div class="ti"><div class="tn">${esc(t.name)}</div>
+            <div class="tm">${esc(t.agents.join('、'))} · ${t.messageCount} 条消息 · ${new Date(t.deletedAt).toLocaleString('zh-CN', { hour12: false })} 删除</div></div>
+            <button class="btn sm" data-restore="${esc(t.trashId)}">恢复</button></div>`
+        )
+        .join('') || '<p class="muted small">回收站是空的。</p>';
+  } catch (e) {
+    box.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+  }
+}
+$('#btnTrash').onclick = showTrash;
+$('#btnTrashClose').onclick = () => $('#trashDialog').close();
+$('#trashList').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-restore]');
+  if (!b) return;
+  b.disabled = true;
+  try {
+    const { project } = await api(`/api/trash/${encodeURIComponent(b.dataset.restore)}/restore`, { method: 'POST' });
+    $('#trashDialog').close();
+    await loadProjects();
+    location.hash = `#/p/${project.id}`;
+    toast(`已恢复「${project.name}」`);
+  } catch (err) {
+    b.disabled = false;
+    toast(err.message);
+  }
+});
 $('#btnPause').onclick = async () => {
   const { project } = await api(`/api/projects/${S.current.id}`, { method: 'PATCH', body: { paused: !S.current.paused } });
   S.current = project;
