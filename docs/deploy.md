@@ -47,6 +47,7 @@ powershell -ExecutionPolicy Bypass -File deploy\windows\update.ps1
 | 看日志 | `Get-Content C:\ProgramData\AgentRoom\app\app-logs\stderr.log -Tail 50` |
 | 查看登录令牌 | `Get-Content C:\ProgramData\AgentRoom\secret\admin-token.txt` |
 | 回滚 | 把 `backup\app-<时间>` 里的 `server`、`public`、`agent` 复制回 `app\`，再重启服务 |
+| 备份 | 每次升级自动备份代码和数据（项目、聊天记录、回收站），不含上传的附件；只保留最近 3 份；磁盘剩余不到 1GB 时不升级 |
 
 ---
 

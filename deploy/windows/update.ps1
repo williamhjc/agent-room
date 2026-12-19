@@ -4,6 +4,7 @@
 #   powershell -ExecutionPolicy Bypass -File deploy\windows\update.ps1
 #
 # 回滚：把 C:\ProgramData\AgentRoom\backup\app-<时间> 里的 server、public、agent 复制回 app\，再重启 AgentRoom-App
+# 备份不含上传的附件（data\uploads），只保留最近 3 份；磁盘剩余不到 1GB 时不升级
 param([string]$Root = 'C:\ProgramData\AgentRoom', [int]$Port = 8787)
 $ErrorActionPreference = 'Stop'
 $Source = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -11,10 +12,22 @@ $app = Join-Path $Root 'app'
 if (-not (Test-Path "$app\Start-App.ps1")) { throw "没有找到已部署的服务：$app（首次部署请用 install.ps1）" }
 
 $bk = Join-Path $Root ("backup\app-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-Write-Host "==> 备份到 $bk" -ForegroundColor Cyan
+# 备份：代码 + 数据（项目、聊天记录、回收站），不含上传的附件 uploads——附件升级时不会被改动，每次都复制一遍会把磁盘撑满
+$free = (Get-PSDrive ($Root.Substring(0, 1))).Free
+if ($free -lt 1GB) { throw "磁盘剩余空间不足 1GB（现在 $([math]::Round($free / 1MB)) MB），先清理再升级。旧备份在 $Root\backup" }
+Write-Host "==> 备份到 $bk（不含附件）" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force $bk | Out-Null
-foreach ($d in 'server', 'public', 'agent', 'data') { if (Test-Path "$app\$d") { Copy-Item "$app\$d" "$bk\$d" -Recurse -Force } }
+foreach ($d in 'server', 'public', 'agent') { if (Test-Path "$app\$d") { Copy-Item "$app\$d" "$bk\$d" -Recurse -Force } }
+if (Test-Path "$app\data") {
+  New-Item -ItemType Directory -Force "$bk\data" | Out-Null
+  Get-ChildItem "$app\data" -Force | Where-Object { $_.Name -ne 'uploads' } | ForEach-Object { Copy-Item $_.FullName "$bk\data\$($_.Name)" -Recurse -Force }
+}
 Copy-Item "$app\package.json" $bk -Force
+# 只留最近 3 份备份
+Get-ChildItem (Join-Path $Root 'backup') -Directory -Filter 'app-*' | Sort-Object Name -Descending | Select-Object -Skip 3 | ForEach-Object {
+  Write-Host "    删除旧备份 $($_.Name)" -ForegroundColor DarkGray
+  Remove-Item $_.FullName -Recurse -Force
+}
 
 Write-Host '==> 替换代码' -ForegroundColor Cyan
 $depsChanged = (Get-FileHash (Join-Path $Source 'package-lock.json')).Hash -ne (Get-FileHash "$app\package-lock.json" -ErrorAction SilentlyContinue).Hash
