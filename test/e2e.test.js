@@ -854,3 +854,30 @@ test('Codex 旧版（没有 app-server）：自动退回 codex exec 逐条处理
   assert.ok(user.acts.find((e) => e.agent === 'Bob' && /不支持 app-server/.test(e.text)));
   user.ws.close();
 });
+
+test('重启补做：交给 CLI 还没回复的任务会补做；CLI 中途用 room inbox 看过并处理的不再当新任务', async () => {
+  const { project, tok } = await newProject([{ name: 'Alice', type: 'claude', role: '开发' }]);
+  const user = await userClient(project.id);
+  // 连接器不在线时来了 3 条：任务1 是上一轮交给 CLI 的（还没回复就重启了），任务2、任务3 被 CLI 用 room inbox 看过并处理了
+  for (const t of ['任务1', '任务2', '任务3']) {
+    user.say(`@Alice ${t}`);
+    await waitFor(() => user.msgs.find((m) => m.text === `@Alice ${t}`));
+  }
+  const m1 = user.msgs.find((m) => m.text === '@Alice 任务1');
+  const inbox = start(['agent/room.js', 'inbox'], roomEnv(project, 'Alice', tok.Alice));
+  assert.equal(await exited(inbox), 0); // 已读游标推进到任务3，并确认接单
+  const sf = path.join(tmp, '.agent-room', 'state', `${project.id}-Alice.json`);
+  fs.writeFileSync(sf, JSON.stringify({ ...JSON.parse(fs.readFileSync(sf, 'utf8')), doneTs: m1.ts - 1, inflight: [m1.id] }));
+  // 之后又来了任务4（CLI 没看过）
+  user.say('@Alice 任务4');
+  await waitFor(() => user.msgs.find((m) => m.text === '@Alice 任务4'));
+
+  const c = start(['agent/connector.js', '--server', WSURL, '--project', project.id, '--agent', 'Alice', '--token', tok.Alice, '--workdir', path.join(tmp, 'wd-backlog'), '--bin', path.resolve('test/fake-claude.mjs'), '--progress-interval', '0', '--usage-interval', '0']);
+  await waitFor(() => /发现 \d+ 条未处理的 @ 消息/.test(c.out), 10000);
+  assert.match(c.out, /发现 2 条未处理的 @ 消息/, '只补做没回复的任务1和没看过的任务4');
+  const start1 = await waitFor(() => user.acts.find((e) => e.agent === 'Alice' && /开始处理/.test(e.text)), 10000);
+  assert.match(start1.text, /2 条消息/);
+  await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && /^收到：/.test(m.text)), 15000);
+  await waitFor(() => !JSON.parse(fs.readFileSync(sf, 'utf8')).inflight.length, 5000); // 回复后从 inflight 移除
+  user.ws.close();
+});

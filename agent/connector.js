@@ -191,14 +191,20 @@ function onServer(data) {
       welcomedOnce = true;
       activity.flush();
       // 补处理：服务端记录的未接单派发 + 已处理游标之后 1 小时内 @ 我的消息
-      const pendIds = new Set([...(data.pending || []), ...(state.limited?.ids || [])]);
+      // 补做哪些：服务端记录的未接单派发 + 额度用完时排着的 + 交给 CLI 但还没回复的（inflight；旧版状态只有 lastTrigger）
+      // + 之后来的、CLI 还没看过的（> 已处理游标，也 > 已读游标：CLI 干活中途用 room inbox 看过并处理的不再当新任务）
       const doneTs = state.doneTs || 0;
+      const isInflight = (m) => (state.inflight ? state.inflight.includes(m.id) : m.id === state.lastTrigger && m.ts > doneTs);
+      const pendIds = new Set([...(data.pending || []), ...(state.limited?.ids || [])]);
+      const seenTs = Math.max(doneTs, readState(conn).seenTs || 0);
       const backlog = history.filter(
         (m) =>
           isForMe(m) &&
           !pending.find((p) => p.id === m.id) &&
           !currentTriggers.find((p) => p.id === m.id) &&
-          (pendIds.has(m.id) || (m.ts > doneTs && Date.now() - m.ts < cfg.backlogHours * 3600_000))
+          (pendIds.has(m.id) ||
+            isInflight(m) ||
+            (m.ts > seenTs && Date.now() - m.ts < cfg.backlogHours * 3600_000))
       );
       if (backlog.length) {
         log(`发现 ${backlog.length} 条未处理的 @ 消息`);
@@ -343,7 +349,7 @@ async function pump() {
   const prompt = buildPrompt(triggers);
   const runStart = Date.now();
   if (state.limited) limitLastTry = runStart;
-  saveState({ lastTrigger: last.id, lastRunStart: runStart, seenTs: history.at(-1)?.ts || last.ts });
+  saveState({ lastTrigger: last.id, lastRunStart: runStart, seenTs: history.at(-1)?.ts || last.ts, inflight: triggers.map((m) => m.id) });
   let reply;
   try {
     reply = await runCli(prompt);
@@ -373,7 +379,7 @@ async function pump() {
   if (reply !== null) post(reply.trim() || '（无输出）', last.id);
   activity.push({ kind: 'end', text: `本轮结束，用时 ${fmtSpan(Date.now() - runStart)}${reply !== null ? '，已回复到群里' : ''}` });
   activity.flush();
-  saveState({ doneTs: last.ts, lastRunEnd: Date.now() });
+  saveState({ doneTs: last.ts, lastRunEnd: Date.now(), inflight: [] });
   running = null;
   act = null;
   currentTriggers = [];
@@ -1083,6 +1089,8 @@ async function runClaude(prompt, allowResume = true) {
 // 和手上的任务一起处理。--replay-user-messages 会在会话读到某条消息时把它（带我们给的 uuid）回显出来，
 // 据此知道每一轮回复对应哪些群消息。空闲 --keep-alive 分钟后关掉 stdin 让进程退出，下次 @ 再 --resume 续上。
 let live = null;
+/** inflight 去掉这些消息 */
+const notIn = (ids, msgs) => (ids || []).filter((id) => !msgs.some((m) => m.id === id));
 const TASK_DONE_RE = /^(completed|failed|killed|stopped|cancelled|canceled|error)$/;
 function liveBusy() {
   return !!live && (live.inTurn || live.sent.size > 0 || live.bg.size > 0);
@@ -1116,7 +1124,7 @@ function livePump() {
   if (inject) log(`正在干活，新消息直接插进会话（${triggers.length} 条）`);
   if (state.limited) limitLastTry = Date.now();
   const text = live ? buildInjectPrompt(triggers) : buildPrompt(triggers);
-  saveState({ lastTrigger: last.id, lastRunStart: Date.now(), seenTs: history.at(-1)?.ts || last.ts });
+  saveState({ lastTrigger: last.id, lastRunStart: Date.now(), seenTs: history.at(-1)?.ts || last.ts, inflight: [...new Set([...(state.inflight || []), ...triggers.map((m) => m.id)])] });
   if (!live) liveStart();
   liveWrite(text, triggers);
   liveSync();
@@ -1267,7 +1275,7 @@ function liveFinishTurn(L, triggers, { text = '', isError = false, limitInfo = n
   } else if (triggers.length) post('（无输出）', last.id);
   activity.push({ kind: 'end', text: bgLeft ? `本轮结束，还有 ${bgLeft} 个后台任务在跑` : `本轮结束，用时 ${fmtSpan(Date.now() - (L.turnStart || Date.now()))}${reply ? '，已回复到群里' : ''}` });
   activity.flush();
-  if (triggers.length) saveState({ doneTs: Math.max(state.doneTs || 0, ...triggers.map((m) => m.ts)), lastRunEnd: Date.now() });
+  if (triggers.length) saveState({ doneTs: Math.max(state.doneTs || 0, ...triggers.map((m) => m.ts)), lastRunEnd: Date.now(), inflight: notIn(state.inflight, triggers) });
   liveSync();
   if (liveBusy()) setStatus('working', workingNote());
   else {
@@ -1324,7 +1332,7 @@ function liveExit(L, code, signal) {
     return;
   }
   const lastId = (unanswered.at(-1) || L.lastTrigger)?.id;
-  const markDone = () => unanswered.length && saveState({ doneTs: Math.max(state.doneTs || 0, ...unanswered.map((m) => m.ts)), lastRunEnd: Date.now() });
+  const markDone = () => unanswered.length && saveState({ doneTs: Math.max(state.doneTs || 0, ...unanswered.map((m) => m.ts)), lastRunEnd: Date.now(), inflight: notIn(state.inflight, unanswered) });
   if (r?.cancelled) {
     activity.push({ kind: 'sys', text: r.timedOut ? '执行超时，会话已结束' : '任务已中止' });
     if (r.timedOut) post(`⚠️ 这次任务执行超过 ${fmtDuration(cfg.timeoutMin * 60_000)}，被连接器终止（--timeout 上限），结果可能不完整。需要继续请再 @我（会接着上次的会话），或调大连接器的 --timeout（0 为不限制）。`, lastId);
