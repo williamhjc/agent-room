@@ -790,3 +790,67 @@ test('防误删：移除一个 agent 不影响项目；删除项目要输入项�
   assert.ok(messages.some((m) => m.text === '一条要保留的消息'));
   assert.ok(!(await api('/api/trash')).trash.some((x) => x.id === project.id), '恢复后从回收站移除');
 });
+
+test('Codex 常驻会话（app-server）：干活中途被 @ 用 turn/steer 插进这一轮；插不进去时下一轮接着做；空闲退出后续接；额度用完排队重试', async () => {
+  const { project, tok } = await newProject([{ name: 'Bob', type: 'codex', role: '开发' }]);
+  const user = await userClient(project.id);
+  const logf = path.join(tmp, 'codex-live', 'fake-codex.log');
+  fs.mkdirSync(path.dirname(logf), { recursive: true });
+  const lines = () => (fs.existsSync(logf) ? fs.readFileSync(logf, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  const replies = () => user.msgs.filter((m) => m.from === 'Bob' && !m.meta);
+  start(['agent/connector.js', '--server', WSURL, '--project', project.id, '--agent', 'Bob', '--token', tok.Bob, '--workdir', path.join(tmp, 'wd-codex'), '--bin', path.resolve('test/fake-codex.mjs'), '--keep-alive', '0.05', '--progress-interval', '0', '--usage-interval', '0', '--limit-retry', '0.05'], { FAKE_CODEX_LOG: logf });
+  await waitFor(() => user.presence.find((a) => a.name === 'Bob' && a.online));
+
+  // 任务A 还在跑时来了任务B：turn/steer 插进同一轮，一次回复里一起说
+  user.say('@Bob [慢:3] 任务A');
+  await waitFor(() => user.presence.find((a) => a.name === 'Bob' && a.status === 'working'));
+  await sleep(1000);
+  user.say('@Bob 任务B');
+  const r1 = await waitFor(() => replies().find((m) => /任务A/.test(m.text)), 10000);
+  assert.equal(r1.text, '收到：任务A、任务B');
+  assert.equal(replies().length, 1, '只回复一次');
+  assert.ok(lines().some((x) => x.method === 'turn/steer'));
+  assert.deepEqual(lines()[0].argv, ['app-server']);
+  // 命令执行环境拿不到连接器的环境变量：room 的连接信息要通过 shell_environment_policy.set 传给 codex
+  const set = lines().find((x) => x.method === 'thread/start').params.config.shell_environment_policy.set;
+  assert.equal(set.AGENT_ROOM_PROJECT, project.id);
+  assert.equal(set.AGENT_ROOM_AGENT, 'Bob');
+  assert.ok(set.AGENT_ROOM_TOKEN && set.AGENT_ROOM_CONFIG && /bin-shim/.test(set.PATH));
+  assert.ok(user.acts.find((e) => e.agent === 'Bob' && /插进正在进行的这一轮/.test(e.text)));
+  const bob = await waitFor(() => user.presence.find((a) => a.name === 'Bob' && a.info?.model === 'gpt-fake-codex'));
+  assert.equal(bob.info.source, 'cli');
+
+  // 这一轮已经在收尾、插不进去：消息不丢，这一轮结束后马上开下一轮做
+  user.say('@Bob [收尾:2] 任务C');
+  await waitFor(() => user.acts.find((e) => e.agent === 'Bob' && e.kind === 'say' && e.text === '看一下结果' && e.ts > r1.ts), 10000);
+  user.say('@Bob 任务D');
+  await waitFor(() => replies().find((m) => m.text === '收到：任务C'), 10000);
+  await waitFor(() => replies().find((m) => m.text === '收到：任务D'), 10000);
+
+  // 空闲 3 秒退出；下次 @ 用 thread/resume 接着同一个会话
+  await waitFor(() => lines().some((x) => x.exit === 'normal'), 10000);
+  const tid = lines().find((x) => x.method === 'turn/steer') && JSON.parse(fs.readFileSync(path.join(tmp, '.agent-room', 'state', `${project.id}-Bob.json`), 'utf8')).sessionId;
+  user.say('@Bob 任务E');
+  await waitFor(() => replies().find((m) => m.text === '收到：任务E'), 10000);
+  const resume = lines().filter((x) => x.method === 'thread/resume');
+  assert.equal(resume.length, 1);
+  assert.equal(resume[0].params.threadId, tid);
+
+  // 额度用完：群里说明，任务排队，恢复后自动重试做完
+  user.say('@Bob [额度] 任务F');
+  await waitFor(() => user.msgs.find((m) => m.from === 'Bob' && m.meta?.kind === 'quota'), 10000);
+  await waitFor(() => replies().find((m) => /收到：任务F/.test(m.text)), 15000);
+  user.ws.close();
+});
+
+test('Codex 旧版（没有 app-server）：自动退回 codex exec 逐条处理，消息不丢', async () => {
+  const { project, tok } = await newProject([{ name: 'Bob', type: 'codex', role: '开发' }]);
+  const user = await userClient(project.id);
+  start(['agent/connector.js', '--server', WSURL, '--project', project.id, '--agent', 'Bob', '--token', tok.Bob, '--workdir', path.join(tmp, 'wd-codex-old'), '--bin', path.resolve('test/fake-codex.mjs'), '--progress-interval', '0', '--usage-interval', '0'], { FAKE_CODEX_OLD: '1' });
+  await waitFor(() => user.presence.find((a) => a.name === 'Bob' && a.online));
+  user.say('@Bob 任务X');
+  const r = await waitFor(() => user.msgs.find((m) => m.from === 'Bob'), 15000);
+  assert.equal(r.text, 'exec收到：任务X');
+  assert.ok(user.acts.find((e) => e.agent === 'Bob' && /不支持 app-server/.test(e.text)));
+  user.ws.close();
+});

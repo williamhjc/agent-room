@@ -981,6 +981,43 @@ export function makeCodexActivity() {
 }
 
 /**
+ * codex app-server 的通知（item/started、item/completed、turn/plan/updated、error）→ 执行过程条目。
+ * 字段是驼峰式：commandExecution{command,aggregatedOutput,exitCode}、agentMessage{text,phase}、reasoning{summary,content} …
+ */
+export function codexAppActivity(method, p = {}) {
+  const out = [];
+  const add = (kind, text) => out.push({ kind, text });
+  const txt = (v) => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x : x?.text || '')).join('\n') : String(v || ''));
+  const it = p.item || {};
+  if (method === 'item/started') {
+    if (it.type === 'commandExecution') add('tool', `运行 ${oneLine(codexCmd(it), 300)}`);
+    else if (it.type === 'mcpToolCall') add('tool', `调用 ${it.server || ''}.${it.tool || ''}`);
+    else if (it.type === 'webSearch') add('tool', `搜索 ${oneLine(it.query, 200)}`);
+    else if (it.type === 'collabAgentToolCall' || it.type === 'subAgentActivity') add('tool', `派子 agent${it.model ? `（${it.model}）` : ''}${it.prompt ? `：${oneLine(it.prompt, 120)}` : ''}`);
+  } else if (method === 'item/completed') {
+    if (it.type === 'agentMessage') {
+      if (it.text?.trim()) add('say', clip(it.text, 1500));
+    } else if (it.type === 'reasoning') add('think', clip(txt(it.summary) || txt(it.content), 1500));
+    else if (it.type === 'commandExecution') {
+      const body = `${it.exitCode != null ? `退出码 ${it.exitCode}` : ''}${it.aggregatedOutput ? `\n${tailText(it.aggregatedOutput, 600)}` : ''}`.trim();
+      add(it.exitCode ? 'err' : 'out', body || '（无输出）');
+    } else if (it.type === 'fileChange') add('tool', `编辑 ${(it.changes || []).map((c) => c.path).slice(0, 5).join('、')}`);
+    else if (it.type === 'mcpToolCall') {
+      if (it.error) add('err', oneLine(it.error?.message || it.error, 300));
+    } else if (it.type === 'plan') add('tool', `计划：${oneLine(it.text, 200)}`);
+    else if (it.type === 'contextCompaction') add('sys', '上下文太长，已自动压缩');
+  } else if (method === 'turn/plan/updated') {
+    const plan = p.plan || [];
+    const cur = plan.find((x) => x.status === 'inProgress' || x.status === 'in_progress');
+    add('tool', `任务清单 ${plan.filter((x) => x.status === 'completed').length}/${plan.length}${cur ? `，当前：${oneLine(cur.step, 80)}` : ''}`);
+  } else if (method === 'error') {
+    const e = p.error || {};
+    add(p.willRetry ? 'sys' : 'err', `${p.willRetry ? '出错，自动重试中：' : ''}${oneLine(e.message || e.codexErrorInfo, 300)}`);
+  }
+  return out;
+}
+
+/**
  * 把执行过程条目攒一小会儿再批量发给服务端：{type:'activity', events}
  * send(data) 返回 false 表示当前没连上，条目留到下次（最多留 200 条）
  */

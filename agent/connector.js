@@ -37,6 +37,7 @@ import {
   describeTool,
   claudeActivity,
   makeCodexActivity,
+  codexAppActivity,
   activitySender,
   MAX_MSG_CHARS,
   longTextToAttachment,
@@ -309,9 +310,11 @@ function post(text, replyTo, meta) {
 }
 
 // ---------- 任务处理 ----------
-/** Claude 常驻会话模式（干活中途来的消息直接插进去）；Codex / dry-run / --no-live 一条做完再做下一条 */
+/** 常驻会话模式（干活中途来的消息直接插进去）：Claude 用 stream-json 输入，Codex 用 app-server 的 turn/steer；dry-run / --no-live 一条做完再做下一条 */
+let codexNoLive = false;
 function useLive() {
-  return cfg.live && !cfg.dryRun && agentCli() === 'claude';
+  if (agentCli() === 'codex' && codexNoLive) return false; // 这台机器的 codex 没有 app-server：退回 codex exec
+  return cfg.live && !cfg.dryRun && ['claude', 'codex'].includes(agentCli());
 }
 async function pump() {
   if (useLive()) return livePump();
@@ -1130,6 +1133,7 @@ ${triggers.map(fmt).join('\n\n')}
 （${liveBusy() ? '这是你工作期间新来的消息。和手上的任务有关就合并考虑，改变了要求就以新消息为准；无关的新任务可以穿插着做，或交给子 agent 并行做' : '新任务'}；已经通过 room inbox 处理过的不用重复做。这一轮的最终输出会原样发到群里。）`;
 }
 function liveStart() {
+  if (agentCli() === 'codex') return codexLiveStart();
   const bin = cfg.bin || 'claude';
   const argv = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages'];
   if (cfg.yolo) argv.push('--dangerously-skip-permissions');
@@ -1160,6 +1164,7 @@ function liveStart() {
 }
 /** 往会话里写一条用户消息；triggers 为这条消息对应的群消息（会话读到后才算进这一轮） */
 function liveWrite(text, triggers = []) {
+  if (live?.kind === 'codex') return codexLiveWrite(text, triggers);
   if (!live?.child || live.closing) return false;
   const uuid = crypto.randomUUID();
   live.sent.set(uuid, triggers);
@@ -1213,7 +1218,7 @@ function liveLine(L, line) {
   if (ev.type === 'result') liveResult(L, ev);
   liveSync();
 }
-/** 会话结束一轮：把这一轮的输出发到群里 */
+/** Claude 会话结束一轮：把这一轮的输出发到群里 */
 function liveResult(L, ev) {
   const triggers = L.turn;
   // 不支持回显的旧版 CLI：已写进去的都算这一轮的
@@ -1222,14 +1227,18 @@ function liveResult(L, ev) {
     L.sent.clear();
   }
   L.turn = [];
-  L.inTurn = false;
   agentSlots.sync(false); // 一轮结束：只有还在跑的子 agent 占名额
+  const text = String(ev.result ?? '');
+  const errText = ev.is_error ? `${text} ${ev.subtype || ''}` : looksLikeLimitResult(text) ? text : '';
+  liveFinishTurn(L, triggers, { text: ev.is_error ? text || ev.subtype : text, isError: !!ev.is_error, limitInfo: errText ? detectLimit(errText) : null });
+}
+/** 一轮结束（Claude / Codex 共用）：发回复、处理额度用完、更新状态，然后看还有没有要做的 */
+function liveFinishTurn(L, triggers, { text = '', isError = false, limitInfo = null }) {
+  L.inTurn = false;
   if (triggers.length) L.lastTrigger = triggers.at(-1);
   const last = L.lastTrigger;
-  const text = String(ev.result ?? '');
   // 额度用完 / 限流：结束会话，任务放回队列，到点自动重试
-  const errText = ev.is_error ? `${text} ${ev.subtype || ''}` : looksLikeLimitResult(text) ? text : '';
-  const info = errText ? detectLimit(errText) : null;
+  const info = limitInfo;
   if (info) {
     const all = [...triggers, ...[...L.sent.values()].flat()];
     L.limitHit = true;
@@ -1242,8 +1251,8 @@ function liveResult(L, ev) {
     enterLimit(info, all.length ? all : [last].filter(Boolean));
     return;
   }
-  let reply = ev.is_error ? `⚠️ 执行出错：${(text || ev.subtype || '未知错误').slice(0, 1500)}` : text.trim();
-  if (state.limited && !ev.is_error) {
+  let reply = isError ? `⚠️ 执行出错：${String(text || '未知错误').slice(0, 1500)}` : String(text).trim();
+  if (state.limited && !isError) {
     log('额度已恢复');
     const wasNotified = state.limited.notified;
     clearLimit();
@@ -1253,7 +1262,7 @@ function liveResult(L, ev) {
   if (reply) {
     // 还有子 agent / 后台任务在跑：这一轮只是阶段性说明，按"自动进展"发（不派活），等全部做完的那一轮才是正式回复
     // 但里面 @ 了人（找人接手 / 请用户确认）就按普通消息发，否则对方收不到
-    if (bgLeft && !ev.is_error && !/@\S/.test(reply)) post(reply, last?.id, { kind: 'progress' });
+    if (bgLeft && !isError && !/@\S/.test(reply)) post(reply, last?.id, { kind: 'progress' });
     else post(reply, last?.id);
   } else if (triggers.length) post('（无输出）', last.id);
   activity.push({ kind: 'end', text: bgLeft ? `本轮结束，还有 ${bgLeft} 个后台任务在跑` : `本轮结束，用时 ${fmtSpan(Date.now() - (L.turnStart || Date.now()))}${reply ? '，已回复到群里' : ''}` });
@@ -1283,11 +1292,14 @@ function liveScheduleIdle() {
 /** 关掉 stdin：会话做完手上的事（包括后台任务）后自己退出 */
 function liveClose() {
   if (!live || live.closing) return;
-  live.closing = true;
-  clearTimeout(live.idleTimer);
+  const L = live;
+  L.closing = true;
+  clearTimeout(L.idleTimer);
   try {
-    live.child.stdin.end();
+    L.child.stdin.end();
   } catch {}
+  // 关了输入还不退出（又没有在干活）就强制结束
+  setTimeout(() => live === L && !liveBusy() && killTree(L.child), 15_000).unref?.();
 }
 function liveExit(L, code, signal) {
   if (L.buf.trim()) liveLine(L, L.buf);
@@ -1301,6 +1313,16 @@ function liveExit(L, code, signal) {
   currentTriggers = [];
   act = null;
   if (L.limitHit) return; // 额度用完已经处理过（任务已排队）
+  if (L.kind === 'codex' && !L.initOk && !r?.cancelled) {
+    // 旧版 codex 没有 app-server（或启动不了）：退回 codex exec 一条一条做，手上的消息重新排队
+    codexNoLive = true;
+    log('这台机器的 codex 不支持 app-server，改回 codex exec 逐条处理（升级 codex 后重启连接器即可支持中途插话）');
+    activity.push({ kind: 'sys', text: '这台机器的 codex 不支持 app-server，改回逐条处理；升级 codex 后重启连接器就能中途插话' });
+    pending = [...unanswered, ...pending.filter((m) => !unanswered.includes(m))];
+    setStatus('idle');
+    setImmediate(pump);
+    return;
+  }
   const lastId = (unanswered.at(-1) || L.lastTrigger)?.id;
   const markDone = () => unanswered.length && saveState({ doneTs: Math.max(state.doneTs || 0, ...unanswered.map((m) => m.ts)), lastRunEnd: Date.now() });
   if (r?.cancelled) {
@@ -1313,7 +1335,7 @@ function liveExit(L, code, signal) {
     const tail = (L.spawnError || L.stderr).trim().split('\n').slice(-5).join('\n').slice(-800);
     const why = signal ? `信号 ${signal}` : `退出码 ${code}`;
     log(`常驻会话进程退出（${why}）${tail ? '：' + tail : ''}`);
-    activity.push({ kind: 'err', text: `claude 会话进程退出（${why}）${tail ? `：${tail}` : ''}` });
+    activity.push({ kind: 'err', text: `${L.kind || 'claude'} 会话进程退出（${why}）${tail ? `：${tail}` : ''}` });
     const info = tail ? detectLimit(tail) : null;
     if (info && unanswered.length) {
       pending = [...unanswered, ...pending.filter((m) => !unanswered.includes(m))];
@@ -1330,7 +1352,7 @@ function liveExit(L, code, signal) {
       return;
     }
     if (unanswered.length) {
-      post(`⚠️ 执行出错：claude 进程意外退出（${why}），这次的任务没有完成。${tail ? `\n${tail}` : ''}\n可能是被系统结束（内存不足）或崩溃。需要继续请再 @我一次（会接着上次的会话）。`, lastId);
+      post(`⚠️ 执行出错：${L.kind || 'claude'} 进程意外退出（${why}），这次的任务没有完成。${tail ? `\n${tail}` : ''}\n可能是被系统结束（内存不足）或崩溃。需要继续请再 @我一次（会接着上次的会话）。`, lastId);
       markDone();
     }
   }
@@ -1338,6 +1360,290 @@ function liveExit(L, code, signal) {
   refreshUsage();
   setImmediate(pump);
 }
+// ---------- Codex 常驻会话：codex app-server（JSON-RPC，一行一条 JSON），干活中途来的 @ 用 turn/steer 插进正在进行的这一轮 ----------
+// 流程：initialize → thread/resume（接着上次的会话）或 thread/start → 没有进行中的一轮就 turn/start，有就 turn/steer；
+// turn/completed 时把这一轮的最终回复（phase=final_answer 的那段）发到群里。空闲退出、中止、撤回、额度用完等和 Claude 共用一套逻辑
+function codexLiveStart() {
+  const bin = cfg.bin || 'codex';
+  const argv = ['app-server', ...codexServerArgs()];
+  log(`启动常驻会话：${bin} ${argv.join(' ')}`);
+  const child = spawnCli(bin, argv);
+  const L = {
+    kind: 'codex',
+    child,
+    resumed: false,
+    gotInit: false,
+    turn: [],
+    sent: new Map(), // uuid -> 群消息：已经交给连接器、还没进入哪一轮的
+    outq: [], // 还没发给 codex 的输入 [{uuid, text}]
+    bg: new Set(),
+    inTurn: false,
+    turnStart: 0,
+    lastEventAt: Date.now(),
+    closing: false,
+    stderr: '',
+    buf: '',
+    idleTimer: null,
+    lastTrigger: null,
+    startedAt: Date.now(),
+    rpcId: 0,
+    calls: new Map(),
+    threadId: null,
+    turnId: null,
+    starting: false,
+    steerBlocked: null,
+    texts: [],
+    lastError: null,
+  };
+  live = L;
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (d) => {
+    L.buf += d;
+    const lines = L.buf.split('\n');
+    L.buf = lines.pop();
+    for (const l of lines) codexLine(L, l);
+  });
+  child.stderr.on('data', (d) => (L.stderr = (L.stderr + d).slice(-20000)));
+  child.stdin.on('error', () => {});
+  child.on('error', (e) => (L.spawnError = `无法启动 ${bin}：${e.message}`));
+  child.on('close', (code, signal) => {
+    for (const c of L.calls.values()) c.rej(new Error('codex app-server 已退出'));
+    L.calls.clear();
+    L.buf = ''; // 剩下的半行不是 Claude 格式，别交给 liveExit 解析
+    liveExit(L, code, signal);
+  });
+  codexHandshake(L);
+}
+/** --extra 里只有 -c / --enable / --disable 这几类对 app-server 有意义，其他的（exec 专用参数）忽略 */
+function codexServerArgs() {
+  const out = [];
+  const x = cfg.extra;
+  for (let i = 0; i < x.length; i++) {
+    if (['-c', '--config', '--enable', '--disable'].includes(x[i]) && x[i + 1]) out.push(x[i], x[++i]);
+    else if (/^(-c|--config|--enable|--disable)=/.test(x[i])) out.push(x[i]);
+  }
+  return out;
+}
+function codexSend(L, obj) {
+  try {
+    L.child.stdin.write(JSON.stringify(obj) + '\n');
+  } catch {}
+}
+function codexCall(L, method, params) {
+  return new Promise((res, rej) => {
+    const id = ++L.rpcId;
+    L.calls.set(id, { res, rej, method });
+    codexSend(L, { id, method, params });
+  });
+}
+async function codexHandshake(L) {
+  try {
+    await codexCall(L, 'initialize', { clientInfo: { name: 'agent_room_connector', title: 'Agent Room', version: '1.0.0' } });
+    L.initOk = true;
+    codexSend(L, { method: 'initialized' });
+    // app-server 执行命令时拿不到连接器进程的环境变量（实测），room 工具的连接信息和 PATH 要通过 shell_environment_policy.set 传进去
+    const shellEnv = {
+      AGENT_ROOM_SERVER: cfg.server,
+      AGENT_ROOM_PROJECT: cfg.project,
+      AGENT_ROOM_AGENT: cfg.agent,
+      AGENT_ROOM_TOKEN: cfg.token,
+      AGENT_ROOM_CONFIG: CONN_FILE,
+      AGENT_ROOM_TOOL: ROOM_TOOL,
+      AGENT_ROOM_CONNECTOR: '1',
+      PATH: SHIM_DIR + path.delimiter + (process.env[pathKey] || ''),
+    };
+    const opts = {
+      cwd: cfg.workdir,
+      approvalPolicy: 'never',
+      sandbox: cfg.yolo ? 'danger-full-access' : cfg.permission || 'workspace-write',
+      // workspace-write 沙箱默认不让联网，room 命令连不上 Room 服务（实测）：写文件仍限制在工作目录，只放开网络
+      config: { shell_environment_policy: { set: shellEnv }, sandbox_workspace_write: { network_access: true } },
+      ...(cfg.model ? { model: cfg.model } : {}),
+    };
+    let r = null;
+    const resume = state.sessionId && !cfg.noResume ? state.sessionId : '';
+    if (resume) {
+      L.resumed = true;
+      try {
+        r = await codexCall(L, 'thread/resume', { threadId: resume, excludeTurns: true, ...opts });
+      } catch (e) {
+        // 续接失败（会话记录不在了等）：开新会话，排着的消息改用带完整背景的提示词
+        log(`续接会话失败（${e.message}），改用新会话`);
+        activity.push({ kind: 'sys', text: '续接上次的会话失败，改用新会话（之前的上下文丢失）' });
+        saveState({ sessionId: null, primed: false });
+        const trig = [...L.sent.values()].flat();
+        if (trig.length) {
+          const uuid = crypto.randomUUID();
+          L.sent = new Map([[uuid, trig]]);
+          L.outq = [{ uuid, text: buildPrompt(trig) }];
+        }
+      }
+    }
+    if (!r) r = await codexCall(L, 'thread/start', opts);
+    if (L !== live) return;
+    L.threadId = r.thread?.id;
+    L.gotInit = true;
+    if (r.model) setModel(r.model, 'cli');
+    if (L.threadId) saveState({ sessionId: L.threadId, primed: true });
+    codexFlush(L);
+  } catch (e) {
+    L.spawnError = `codex app-server 启动失败：${e.message}`;
+    killTree(L.child);
+  }
+}
+function codexLiveWrite(text, triggers = []) {
+  const L = live;
+  if (!L?.child || L.closing) return false;
+  const uuid = crypto.randomUUID();
+  L.sent.set(uuid, triggers);
+  L.outq.push({ uuid, text });
+  clearTimeout(L.idleTimer);
+  codexFlush(L);
+  return true;
+}
+/** 把排着的输入发给 codex：这一轮还在进行就 turn/steer 插进去，否则 turn/start 开新的一轮 */
+function codexFlush(L) {
+  if (L !== live || !L.threadId || L.starting || !L.outq.length || L.closing) return;
+  const input = (items) => items.map((x) => ({ type: 'text', text: x.text, text_elements: [] }));
+  const take = (items) => items.flatMap((x) => {
+    const t = L.sent.get(x.uuid) || [];
+    L.sent.delete(x.uuid);
+    return t;
+  });
+  if (L.turnId) {
+    if (L.steerBlocked === L.turnId) return; // 这一轮已经插不进去了（快结束了），等它结束再开新的一轮
+    const items = L.outq.splice(0);
+    const turnId = L.turnId;
+    codexCall(L, 'turn/steer', { threadId: L.threadId, expectedTurnId: turnId, input: input(items) }).then(
+      () => {
+        L.turn.push(...take(items));
+        activity.push({ kind: 'sys', text: '新消息已插进正在进行的这一轮' });
+        liveSync();
+      },
+      (e) => {
+        log(`插话没成功（${e.message}），等这一轮结束后接着处理`);
+        L.steerBlocked = turnId;
+        L.outq.unshift(...items);
+        if (!L.turnId) codexFlush(L); // 这一轮已经结束了：直接开新的一轮
+      }
+    );
+    return;
+  }
+  const items = L.outq.splice(0);
+  L.starting = true;
+  L.texts = [];
+  L.lastError = null;
+  codexCall(L, 'turn/start', { threadId: L.threadId, input: input(items) }).then(
+    (r) => {
+      L.starting = false;
+      if (r?.turn?.id) L.turnId = r.turn.id;
+      L.turn.push(...take(items));
+      liveBeginTurn(L);
+      liveSync();
+      codexFlush(L); // 开这一轮的这会儿又来了消息：插进去
+    },
+    (e) => {
+      L.starting = false;
+      liveFinishTurn(L, take(items), { text: e.message, isError: true, limitInfo: codexLimitInfo({ message: e.message }) });
+    }
+  );
+}
+/** codex 报的错误是不是额度用完 / 限流 */
+function codexLimitInfo(err) {
+  if (!err) return null;
+  const code = typeof err.codexErrorInfo === 'string' ? err.codexErrorInfo : JSON.stringify(err.codexErrorInfo || '');
+  const msg = String(err.message || '');
+  const hit = detectLimit(`${msg} ${code}`);
+  if (hit) return hit;
+  if (/usageLimitExceeded|rateLimitExceeded|serverOverloaded|SpendLimitExceeded|sessionBudgetExceeded/.test(code)) {
+    return { until: null, transient: /rateLimit|Overloaded/.test(code), text: (msg || code).slice(0, 240) };
+  }
+  return null;
+}
+function codexLine(L, line) {
+  const t = line.trim();
+  if (!t.startsWith('{') || L !== live) return;
+  let m;
+  try {
+    m = JSON.parse(t);
+  } catch {
+    return;
+  }
+  L.lastEventAt = Date.now();
+  // 对我们请求的回复
+  if (m.id != null && !m.method) {
+    const c = L.calls.get(m.id);
+    if (!c) return;
+    L.calls.delete(m.id);
+    if (m.error) c.rej(new Error(m.error.message || JSON.stringify(m.error)));
+    else c.res(m.result);
+    return;
+  }
+  // codex 反过来问我们（审批等）。连接器用 approvalPolicy=never，正常不会来；万一来了按权限设置自动答复，不让它卡住
+  if (m.id != null && m.method) {
+    let result;
+    if (/requestApproval$/.test(m.method)) {
+      result = { decision: cfg.yolo ? 'accept' : 'decline' };
+      activity.push({ kind: 'sys', text: `codex 请求审批（${m.method}），已自动${cfg.yolo ? '同意' : '拒绝'}` });
+    } else if (m.method === 'item/tool/requestUserInput') result = { answers: {} };
+    else if (m.method === 'mcpServer/elicitation/request') result = { action: 'decline' };
+    if (result) codexSend(L, { id: m.id, result });
+    else codexSend(L, { id: m.id, error: { code: -32601, message: `Agent Room 连接器不支持 ${m.method}` } });
+    return;
+  }
+  const p = m.params || {};
+  activity.push(codexAppActivity(m.method, p));
+  switch (m.method) {
+    case 'turn/started':
+      if (p.turn?.id && !L.turnId) L.turnId = p.turn.id;
+      liveBeginTurn(L);
+      break;
+    case 'item/started':
+      if (p.item?.type === 'commandExecution') noteAction(`运行 ${short(p.item.command, 70)}`);
+      else if (p.item?.type === 'fileChange') noteAction('编辑文件');
+      else noteAction();
+      break;
+    case 'item/completed':
+      if (p.item?.type === 'agentMessage' && p.item.text?.trim()) {
+        L.texts.push({ text: p.item.text, phase: p.item.phase || '' });
+        noteAction('', p.item.text);
+      } else noteAction();
+      break;
+    case 'turn/plan/updated':
+      if (act) act.todos = (p.plan || []).map((x) => ({ text: x.step, done: x.status === 'completed', active: /progress/i.test(x.status || '') }));
+      noteAction('更新任务清单');
+      break;
+    case 'error':
+      if (!p.willRetry) L.lastError = p.error;
+      break;
+    case 'turn/completed':
+      codexTurnDone(L, p.turn || {});
+      break;
+    case 'thread/started':
+      if (p.thread?.model) setModel(p.thread.model, 'cli');
+      break;
+  }
+  liveSync();
+}
+function codexTurnDone(L, turn) {
+  L.turnId = null;
+  L.steerBlocked = null;
+  const triggers = L.turn;
+  L.turn = [];
+  // 最终回复：优先 phase=final_answer 的那段，其次最后一段不是中途说明的，再不行就最后一段
+  const t = L.texts;
+  const final = [...t].reverse().find((x) => x.phase === 'final_answer') || [...t].reverse().find((x) => x.phase !== 'commentary') || t.at(-1);
+  L.texts = [];
+  if (turn.status === 'failed') {
+    const err = turn.error || L.lastError || {};
+    liveFinishTurn(L, triggers, { text: err.message || '这一轮执行失败', isError: true, limitInfo: codexLimitInfo(err) });
+  } else if (turn.status === 'interrupted') {
+    liveFinishTurn(L, triggers, { text: final?.text ? `${final.text}\n\n（这一轮被中断）` : '（这一轮被中断，没有完成）' });
+  } else liveFinishTurn(L, triggers, { text: final?.text || '' });
+  if (live === L) codexFlush(L); // 这一轮快结束时没插进去的消息：开新的一轮接着做
+}
+
 // 兜底检查：单轮超过 --timeout 就终止；后台任务长时间没有任何动静就不再等它
 setInterval(() => {
   const L = live;
