@@ -38,7 +38,7 @@ export function liveCaption(state, st) {
     case 'stopped':
       return '会话窗口开着，但没有在 room wait：群里 @ 它收不到，需要回到窗口让它继续 room wait';
     case 'idle':
-      return '空闲，@它就开工';
+      return st?.bg ? `后台进行中，@它就开工：${st.bg.note}` : '空闲，@它就开工';
     case 'error':
       return `出错${note}`;
     case 'quota':

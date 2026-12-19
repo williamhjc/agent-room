@@ -282,6 +282,9 @@ function presence(projectId) {
       info: st?.info || null, // 当前模型 / CLI 版本
       lastActivity: st?.lastActivity || null,
       workingSince: online && st.status === 'working' ? st.workingSince || null : null,
+      // 后台任务（room progress）：CLI 进程结束后仍有子 agent / 长任务在跑；过期自动不显示
+      bg: st?.bg && st.bg.until > Date.now() ? { note: st.bg.note, at: st.bg.at, until: st.bg.until } : null,
+      lastPost: st?.lastPost || null, // { ts, text } 最近一次发言的前 40 字
     };
   });
 }
@@ -433,7 +436,10 @@ function postMessage(projectId, { from, fromType, text, replyTo, attachments, me
   if (fromType === 'agent') {
     const st = agentState(projectId, from);
     st.lastActivity = Date.now();
-    if (meta?.kind !== 'progress') st.lastPostAt = Date.now();
+    if (meta?.kind !== 'progress') {
+      st.lastPostAt = Date.now();
+      st.lastPost = { ts: st.lastPostAt, text: String(text || '').replace(/s+/g, ' ').trim().slice(0, 40) };
+    }
     if (!st.ackCapable && pendingOf(projectId, from).size) {
       pendingOf(projectId, from).clear();
       markPendingDirty();
@@ -906,7 +912,7 @@ function onHello(ws, data, send, req) {
     if (mode === 'wait') {
       // 正在干活的会话可能把 room wait 放到后台跑：开始干活后还没发过言，就继续算"工作中"（最多 30 分钟）
       // （只看 room wait 接单开始的工作；因为会话窗口有动静而推断的"工作中"，再次 room wait 就说明干完了）
-      const busy = st.status === 'working' && st.workingVia !== 'activity' && (st.lastPostAt || 0) < (st.workingSince || 0) && Date.now() - (st.workingSince || 0) < 30 * 60_000;
+      const busy = st.status === 'working' && st.workingVia !== 'activity' && ((st.lastPostAt || 0) < (st.workingSince || 0) || (st.bg && st.bg.until > Date.now())) && Date.now() - (st.workingSince || 0) < 30 * 60_000;
       if (!busy && st.status !== 'quota') setAgentStatus(st, 'idle', '等待新消息');
     } else if (mode === 'tool' && noListener && ACTIVE_CMDS.has(data.cmd) && st.status !== 'quota') {
       // 会话模式在两次 room wait 之间用 room send / inbox 等命令，说明它正在干活
@@ -1036,6 +1042,22 @@ function onMessage(ws, data, send) {
     case 'status': {
       if (!st) return;
       setAgentStatus(st, data.status, data.note, data.until);
+      broadcastPresence(ctx.projectId);
+      if (data.clientId) send({ type: 'acked', clientId: data.clientId });
+      return;
+    }
+    case 'bg': {
+      // room progress：登记 / 刷新 / 清除后台任务（ttl 分钟内有效）
+      if (!st) return;
+      if (data.done) {
+        st.bg = null;
+        // 因后台任务而保持"工作中"的会话，后台做完后回到空闲
+        if (st.status === 'working' && st.workingVia !== 'activity' && !connsOf(st, 'listener').length) setAgentStatus(st, 'idle', '后台任务完成');
+      } else {
+        const ttl = Math.min(24 * 60, Math.max(1, Number(data.ttl) || 30));
+        st.bg = { note: String(data.note || '').slice(0, 200), at: Date.now(), until: Date.now() + ttl * 60_000 };
+        st.lastActivity = Date.now();
+      }
       broadcastPresence(ctx.projectId);
       if (data.clientId) send({ type: 'acked', clientId: data.clientId });
       return;

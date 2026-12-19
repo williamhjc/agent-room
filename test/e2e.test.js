@@ -197,6 +197,28 @@ test('会话模式：room wait 阻塞到被 @，room send 回复带 replyTo 与�
   user.ws.close();
 });
 
+test('room progress：登记后台任务后在线状态带 bg，--done 清除；最近发言带 lastPost', async () => {
+  const { project, tok } = await newProject([{ name: 'Codex', type: 'codex' }]);
+  const user = await userClient(project.id);
+  const env = roomEnv(project, 'Codex', tok.Codex);
+  const w = start(['agent/room.js', 'wait', '--timeout', '30'], env, { capture: true });
+  await waitFor(() => user.presence.find((x) => x.name === 'Codex')?.listening);
+  const p1 = start(['agent/room.js', 'progress', 'Mac 回归跑到 40%', '--ttl', '10'], env, { capture: true });
+  assert.equal(await exited(p1), 0, p1.out);
+  const a = await waitFor(() => user.presence.find((x) => x.name === 'Codex' && x.bg));
+  assert.equal(a.bg.note, 'Mac 回归跑到 40%');
+  assert.ok(a.bg.until - a.bg.at >= 9 * 60_000);
+  const s = start(['agent/room.js', 'send', '阶段完成，回归还在跑，详情稍后补充说明'], env, { capture: true });
+  assert.equal(await exited(s), 0, s.out);
+  const b = await waitFor(() => user.presence.find((x) => x.name === 'Codex' && x.lastPost));
+  assert.equal(b.lastPost.text, '阶段完成，回归还在跑，详情稍后补充说明');
+  const p2 = start(['agent/room.js', 'progress', '--done'], env, { capture: true });
+  assert.equal(await exited(p2), 0, p2.out);
+  await waitFor(() => user.presence.find((x) => x.name === 'Codex' && !x.bg));
+  w.kill();
+  user.ws.close();
+});
+
 test('附件：伪造的附件 URL 会被丢弃，HTML 等类型强制下载', async () => {
   const { project, tok } = await newProject([{ name: 'A', type: 'claude' }]);
   const up = await fetch(`${BASE}/api/projects/${project.id}/uploads?name=x.html`, {

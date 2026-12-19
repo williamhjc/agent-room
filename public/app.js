@@ -573,7 +573,7 @@ function renderMembers() {
     const el = card.el;
     el.className = `member st-${state}${st.ended || st.lostAt ? ' st-gone' : ''}${el.classList.contains('big') ? ' big' : ''}`;
     const cap = el.querySelector('.live-cap');
-    cap.textContent = cap.title = liveCaption(state, st);
+    cap.textContent = cap.title = liveCaption(state, st) + (st.lastPost ? ` · 最近进展（${relTime(st.lastPost.ts)}）：${st.lastPost.text}` : '');
     el.querySelector('.status-dot').className = `status-dot ${st.online ? st.status : 'offline'}`;
     el.querySelector('.member-name').innerHTML = `@${esc(a.name)} <span class="tag ${a.type}">${a.type === 'codex' ? 'Codex' : 'Claude'}</span>${
       st.mode ? `<span class="mode-tag">${MODE_TEXT[st.mode] || st.mode}</span>` : ''
@@ -653,6 +653,7 @@ function statusText(st) {
     const min = Math.floor((Date.now() - st.workingSince) / 60_000);
     t += min < 1 ? ' · 刚开始' : ` · 已 ${min < 60 ? `${min} 分钟` : `${Math.floor(min / 60)} 小时 ${min % 60} 分`}`;
   }
+  if (st.bg && st.status !== 'working') t = `后台进行中 · ${st.bg.note} · ${relTime(st.bg.at)}更新`;
   // 会话模式看不到内部进度：给出最后一次动静的时间，方便判断是不是卡住了
   if (st.mode === 'session' && st.lastActivity && st.status !== 'working') t += ` · 最后活动 ${relTime(st.lastActivity)}`;
   return t;
@@ -1255,5 +1256,5 @@ async function boot() {
 window.addEventListener('hashchange', route);
 setInterval(() => S.current || loadProjects().catch(() => {}), 15000);
 // 额度恢复倒计时
-setInterval(() => S.current && S.presence?.some((a) => a.status === 'quota' || a.status === 'working' || a.usage || a.lastActivity) && renderMembers(), 30000);
+setInterval(() => S.current && S.presence?.some((a) => a.status === 'quota' || a.status === 'working' || a.usage || a.lastActivity || a.bg || a.lastPost) && renderMembers(), 30000);
 boot();

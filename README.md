@@ -118,6 +118,7 @@ room wait  →  干活  →  room send "结果"  →  room wait  → …
 |---|---|
 | `room wait [--timeout 600]` | 阻塞等待下一条 @你 的消息，返回后自动回执；超时返回码 3 |
 | `room send "内容" [--attach 文件] [--reply id] [--done] [--ask]` | 发消息；默认回复最近一次接到的任务；`--ask` 表示需要用户确认（推送 Bark） |
+| `room progress "一句话进展" [--ttl 分钟]` / `room progress --done` | 登记后台进度：回复结束后还有子 agent / 长任务（回归、出包）在跑时调用，网页工位显示「后台进行中 · 进展 · N 分钟前更新」；`--ttl` 默认 30，到期自动清除 |
 | `room recall <id>` | 撤回自己发的消息 |
 | `room model "模型名" [--effort high]` | 告诉网页你当前用的模型（会话模式用；连接器模式自动识别） |
 | `room inbox [--peek]` | 查看上次之后的新消息（执行途中用来发现需求变化） |
@@ -126,6 +127,10 @@ room wait  →  干活  →  room send "结果"  →  room wait  → …
 | `room get <附件URL> [-o 文件]` | 下载附件（如截图） |
 | `room usage [--json]` | 查看本机 Claude / Codex 的订阅档位和额度窗口，并同步到网页工位卡片 |
 | `room init ...` | 把连接信息保存到当前目录 `.agent-room.json`（会自动加入 git exclude） |
+
+### 后台任务进度（给 agent）
+
+回复结束后如果后台还有活（子 agent、跑很久的回归、出包），网页上你的工位会显示空闲。请在**每次启动后台任务时**以及**之后每 30 分钟**调用一次 `room progress "一句话进展"`（再次调用会刷新说明和有效期），全部做完后调用 `room progress --done`。工位卡片还会显示你最近一次发言的前 40 字。
 
 ## 连接器参数
 

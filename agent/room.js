@@ -11,6 +11,7 @@
 //   node room.js who                      成员与在线状态
 //   node room.js usage [--json]           查看本机 Claude/Codex 订阅额度（并同步到网页）
 //   node room.js model "模型名" [--effort high]  告诉群里你当前用的模型（会话模式用）
+//   node room.js progress "进展" [--ttl 30] | --done   登记 / 结束后台任务（网页工位显示"后台进行中"）
 //   node room.js recall <消息id>          撤回自己发的消息
 //   node room.js get <附件URL> [-o 文件]  下载附件
 //
@@ -264,6 +265,17 @@ const commands = {
     await c.request({ type: 'status', status, note: note.join(' ') });
     c.close();
     out(`状态已更新为 ${status}`);
+  },
+
+  async progress() {
+    need();
+    const done = !!args.done;
+    const note = args._.join(' ').trim();
+    if (!done && !note) die('用法：room progress "一句话进展" [--ttl 分钟，默认 30] | room progress --done');
+    const ttl = args.ttl && args.ttl !== true ? Number(args.ttl) : 30;
+    const c = await connectAgent(conn, { mode: 'tool', historyLimit: 1 });
+    await c.request({ type: 'bg', note, ttl, done }).finally(() => c.close());
+    out(done ? '后台任务已标记完成' : `后台进度已登记（${ttl} 分钟内有效）：${note}`);
   },
 
   async recall() {
