@@ -160,6 +160,14 @@ foreach ($t in @(
   Start-ScheduledTask -TaskName $t.Name
 }
 
+Step '注册看门狗（服务卡死时自动重启）'
+$wd = Join-Path $Root 'watchdog.ps1'
+Copy-Item (Join-Path $PSScriptRoot 'watchdog.ps1') $wd -Force
+$wdAction = New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$wd`" -Port $Port -Root `"$Root`""
+$wdTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+$wdSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -StartWhenAvailable
+Register-ScheduledTask -TaskName AgentRoom-Watchdog -Action $wdAction -Trigger $wdTrigger -Settings $wdSettings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+
 Step '放行防火墙 80/443'
 if (-not (Get-NetFirewallRule -DisplayName 'AgentRoom HTTPS' -ErrorAction SilentlyContinue)) {
   New-NetFirewallRule -DisplayName 'AgentRoom HTTPS' -Direction Inbound -Protocol TCP -LocalPort 80, 443 -Action Allow | Out-Null

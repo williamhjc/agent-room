@@ -53,6 +53,16 @@ for ($i = 0; $i -lt 20 -and -not $ok; $i++) {
   Start-Sleep -Seconds 1
   try { Invoke-WebRequest "http://127.0.0.1:$Port/healthz" -UseBasicParsing -TimeoutSec 3 | Out-Null; $ok = $true } catch {}
 }
+Write-Host '==> 看门狗（服务卡死时自动重启）' -ForegroundColor Cyan
+$wd = Join-Path $Root 'watchdog.ps1'
+Copy-Item (Join-Path $PSScriptRoot 'watchdog.ps1') $wd -Force
+if (-not (Get-ScheduledTask -TaskName AgentRoom-Watchdog -ErrorAction SilentlyContinue)) {
+  $wdAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$wd`" -Port $Port -Root `"$Root`""
+  $wdTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+  $wdSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew -StartWhenAvailable
+  Register-ScheduledTask -TaskName AgentRoom-Watchdog -Action $wdAction -Trigger $wdTrigger -Settings $wdSettings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+  Write-Host '    已注册计划任务 AgentRoom-Watchdog（每分钟检查一次）' -ForegroundColor DarkGray
+}
 if ($ok) {
   Write-Host '升级完成，服务正常。浏览器按 Ctrl+F5 刷新。' -ForegroundColor Green
 } else {

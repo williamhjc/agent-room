@@ -6,7 +6,7 @@
 // 每次启动把命令行参数追加到 FAKE_CLAUDE_LOG（一行一个 JSON），退出时也记一行
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const argv = process.argv.slice(2);
 if (argv.includes('--version')) {
@@ -24,6 +24,13 @@ const contentOf = (m) => (typeof m.message?.content === 'string' ? m.message.con
 const tasksIn = (texts) => [...new Set(texts.flatMap((t) => t.match(/任务[A-Z0-9]+/g) || []))];
 
 out({ type: 'system', subtype: 'init', model: 'claude-fake-opus', agents: ['worker'] });
+// FAKE_CLAUDE_MCP_MB：模拟一个越吃越多内存的 MCP 子进程（父进程退出后它不会自己退出）
+if (process.env.FAKE_CLAUDE_MCP_MB) {
+  const mb = +process.env.FAKE_CLAUDE_MCP_MB;
+  const mcp = spawn(process.execPath, ['-e', `globalThis.b = Buffer.alloc(${mb} * 1048576, 1); setInterval(() => {}, 1000)`], { stdio: 'ignore', detached: process.platform !== 'win32' });
+  mcp.unref();
+  logLine({ mcpPid: mcp.pid });
+}
 // --settings 里配置的 PreToolUse hook（连接器用它限制同时跑的子 agent 数）
 const si = argv.indexOf('--settings');
 const settings = si >= 0 ? JSON.parse(fs.readFileSync(argv[si + 1], 'utf8')) : {};

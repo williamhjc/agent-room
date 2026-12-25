@@ -152,6 +152,7 @@ room wait  →  干活  →  room send "结果"  →  room wait  → …
 | `--history 40` / `--no-resume` | 新会话带入的历史条数 / 每次开新会话 |
 | `--worker-model sonnet` | Claude 的 worker 子 agent 用什么模型（主模型负责拆解、审查，具体活交给它），`off` 关闭。主模型已经是这个档位时自动不用 |
 | `--max-agents 2` | Claude 同时最多跑几个子 agent（开多了 agent 所在的机器会很卡），超出的会被拒绝并告诉模型原因；`0` 不限制 |
+| `--max-session-mb 2048` | 常驻会话（CLI + MCP 插件等子进程）内存上限，超过就在这一轮做完后重启会话（上下文续上），并清理遗留的子进程；`0` 不限制 |
 | `--keep-alive 10` | Claude 常驻会话空闲多少分钟后退出、释放内存（下次被 @ 时接着同一个会话）；`0` 每轮做完就退出 |
 | `--no-live` | 不用常驻会话，回到一条做完再做下一条 |
 | `--dry-run` | 不调用 CLI，只回显（联调用） |

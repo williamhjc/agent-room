@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 
 let WSImpl = globalThis.WebSocket;
 if (!WSImpl) {
@@ -1057,23 +1057,52 @@ export function pidAlive(pid) {
     return e.code === 'EPERM';
   }
 }
-function listProcesses() {
+// 进程列表：{ pid, ppid, name, cmd, mem }，mem 为字节（Windows 用私有提交内存，被换出也算；其他系统用常驻内存）
+const PS_LIST = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name)`t$($_.PrivatePageCount)`t$($_.CommandLine)" }';
+function parseProcessList(txt) {
   const map = new Map();
   if (process.platform === 'win32') {
-    const ps = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name)`t$($_.CommandLine)" }';
-    const txt = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 64 << 20 });
     for (const line of txt.split(/\r?\n/)) {
-      const [pid, ppid, name, ...cmd] = line.split('\t');
-      if (+pid) map.set(+pid, { pid: +pid, ppid: +ppid, name: name || '', cmd: cmd.join('\t') });
+      const [pid, ppid, name, mem, ...cmd] = line.split('\t');
+      if (+pid) map.set(+pid, { pid: +pid, ppid: +ppid, name: name || '', mem: +mem || 0, cmd: cmd.join('\t') });
     }
   } else {
-    const txt = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8', timeout: 10000, maxBuffer: 64 << 20 });
     for (const line of txt.split('\n')) {
-      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
-      if (m) map.set(+m[1], { pid: +m[1], ppid: +m[2], name: path.basename(m[3].split(' ')[0]), cmd: m[3] });
+      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/);
+      if (m) map.set(+m[1], { pid: +m[1], ppid: +m[2], name: path.basename(m[4].split(' ')[0]), mem: +m[3] * 1024, cmd: m[4] });
     }
   }
   return map;
+}
+const PS_ARGS = process.platform === 'win32' ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_LIST]] : ['ps', ['-A', '-o', 'pid=,ppid=,rss=,args=']];
+function listProcesses() {
+  return parseProcessList(execFileSync(PS_ARGS[0], PS_ARGS[1], { encoding: 'utf8', timeout: 20000, windowsHide: true, maxBuffer: 64 << 20 }));
+}
+/** 异步版：不阻塞调用方的事件循环（连接器定时查内存用） */
+export function listProcessesAsync() {
+  return new Promise((resolve, reject) =>
+    execFile(PS_ARGS[0], PS_ARGS[1], { encoding: 'utf8', timeout: 30000, windowsHide: true, maxBuffer: 64 << 20 }, (err, out) => (err ? reject(err) : resolve(parseProcessList(out))))
+  );
+}
+/** 某个进程及其全部子孙进程 */
+export function processTree(procs, rootPid) {
+  const kids = new Map();
+  for (const p of procs.values()) {
+    if (!kids.has(p.ppid)) kids.set(p.ppid, []);
+    kids.get(p.ppid).push(p);
+  }
+  const out = [];
+  const seen = new Set();
+  const stack = [rootPid];
+  while (stack.length) {
+    const pid = stack.pop();
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const p = procs.get(pid);
+    if (p) out.push(p);
+    for (const c of kids.get(pid) || []) if (c.pid !== pid) stack.push(c.pid);
+  }
+  return out;
 }
 /**
  * 找到运行当前命令的 Claude Code / Codex 进程：返回 { cli, pid, session } 或 null。

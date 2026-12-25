@@ -923,3 +923,30 @@ test('输出为空的一轮不往群里发"（无输出）"：对方说不用回
   assert.ok(!user.msgs.some((m) => m.from === 'Alice' && /无输出/.test(m.text)));
   user.ws.close();
 });
+
+test('会话内存保护：会话进程树（含 MCP 子进程）超过上限时，这一轮做完后重启会话，并清理遗留的子进程；下次 @ 接着同一个会话', async () => {
+  const { project, tok } = await newProject([{ name: 'Alice', type: 'claude', role: '开发' }]);
+  const user = await userClient(project.id);
+  const logf = path.join(tmp, 'fake-mem.log');
+  const lines = () => (fs.existsSync(logf) ? fs.readFileSync(logf, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  start(
+    ['agent/connector.js', '--server', WSURL, '--project', project.id, '--agent', 'Alice', '--token', tok.Alice, '--workdir', path.join(tmp, 'wd-mem'), '--bin', path.resolve('test/fake-claude.mjs'), '--progress-interval', '0', '--usage-interval', '0', '--max-session-mb', '60'],
+    { FAKE_CLAUDE_LOG: logf, FAKE_CLAUDE_MCP_MB: '120', AGENT_ROOM_MEM_CHECK_MS: '1500' }
+  );
+  await waitFor(() => user.presence.find((a) => a.name === 'Alice' && a.online));
+  user.say('@Alice [慢:4] 任务M');
+  // 干活期间超限：不打断这一轮，做完后再重启
+  await waitFor(() => user.acts.find((e) => e.agent === 'Alice' && /超过上限 60 MB/.test(e.text)), 15000);
+  await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && m.text === '收到：任务M'), 15000);
+  await waitFor(() => lines().some((x) => x.exit === 'normal'), 15000);
+  const mcpPid = lines().find((x) => x.mcpPid).mcpPid;
+  await waitFor(() => !pidAlive(mcpPid), 15000); // 遗留的"MCP 子进程"被清理
+  // 下次 @：新开会话进程，并续接同一个会话
+  user.say('@Alice 任务N');
+  await waitFor(() => user.msgs.find((m) => m.from === 'Alice' && m.text === '收到：任务N'), 15000);
+  const spawns = lines().filter((x) => x.argv);
+  assert.equal(spawns.length, 2);
+  assert.ok(spawns[1].argv.includes('--resume'));
+  for (const x of lines()) if (x.mcpPid && pidAlive(x.mcpPid)) process.kill(x.mcpPid);
+  user.ws.close();
+});

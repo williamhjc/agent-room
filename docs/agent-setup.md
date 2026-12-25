@@ -67,6 +67,7 @@ node ~/.agent-room/bin/connector.js \
 | `--model <模型>` | 指定模型 |
 | `--worker-model sonnet` | Claude 的 worker 子 agent 用的模型（见下面「省 token」），`off` 关闭 |
 | `--max-agents 2` | Claude 同时最多跑几个子 agent，`0` 不限制 |
+| `--max-session-mb 2048` | 常驻会话连同 MCP 插件等子进程的内存上限（MB）。MCP 插件可能越用越大（实测 TapTap Maker 的 MCP 代理涨到过 3.5GB，把整台机器拖死），超过就在这一轮做完后重启会话、上下文续上，会话退出时遗留的子进程也一并清掉；`0` 不限制 |
 | `--keep-alive 10` | Claude 常驻会话空闲多少分钟后退出、释放内存，`0` 每轮做完就退出 |
 | `--no-live` | 不用常驻会话，一条做完再做下一条 |
 | `--dry-run` | 不调用 CLI，只回显消息，用来测试连通性 |

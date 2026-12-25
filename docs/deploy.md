@@ -48,6 +48,7 @@ powershell -ExecutionPolicy Bypass -File deploy\windows\update.ps1
 | 查看登录令牌 | `Get-Content C:\ProgramData\AgentRoom\secret\admin-token.txt` |
 | 回滚 | 把 `backup\app-<时间>` 里的 `server`、`public`、`agent` 复制回 `app\`，再重启服务 |
 | 备份 | 每次升级自动备份代码和数据（项目、聊天记录、回收站），不含上传的附件；只保留最近 3 份；磁盘剩余不到 1GB 时不升级 |
+| 看门狗 | 计划任务 `AgentRoom-Watchdog` 每分钟访问一次 `/healthz`，连续 3 次没响应（服务卡死但进程没退出，例如整机内存被吃光）就结束卡死的进程让 Start-App 重新拉起，还不行就重启 `AgentRoom-App` 任务。日志 `app-logswatchdog.log`，里面会记下当时的可用内存和最占内存的进程。`update.ps1` 会自动注册 |
 
 ---
 

@@ -7,7 +7,7 @@
 //   node agent/connector.js --server ws://HOST:8787/ws --project <ID> --agent <名称> --token <TOKEN> \
 //        [--workdir 路径] [--cli claude|codex] [--bin 可执行文件] [--permission 模式] [--yolo] \
 //        [--model 模型] [--extra "额外参数"] [--timeout 分钟，默认 720] [--limit-retry 分钟] [--usage-interval 分钟，默认 5，0 关闭] [--progress-interval 分钟，默认 20，0 关闭] [--history 条数]
-//        [--worker-model sonnet|off] [--max-agents 2] [--keep-alive 分钟，默认 10] [--no-live]
+//        [--worker-model sonnet|off] [--max-agents 2] [--keep-alive 分钟，默认 10] [--max-session-mb 2048] [--no-live]
 //
 // Claude：常驻会话（stream-json 输入），干活中途被 @ 时新消息直接插进正在执行的会话，不用排队；
 //         注册一个 worker 子 agent（默认 Sonnet），主模型负责拆解、审查，具体活交给它，省 token、可并行。
@@ -38,6 +38,8 @@ import {
   claudeActivity,
   makeCodexActivity,
   codexAppActivity,
+  listProcessesAsync,
+  processTree,
   activitySender,
   MAX_MSG_CHARS,
   longTextToAttachment,
@@ -76,6 +78,8 @@ const cfg = {
   keepAliveMin: parseFloat(args['keep-alive'] ?? env.AGENT_ROOM_KEEP_ALIVE ?? '10'),
   // Claude 的执行子 agent 用什么模型：主模型负责拆解和审查，具体活交给它（省 token）；off 关闭
   workerModel: String(args['worker-model'] ?? env.AGENT_ROOM_WORKER_MODEL ?? 'sonnet').trim(),
+  // 常驻会话（CLI + MCP 等子进程）内存上限（MB），超过就在这一轮做完后重启会话；0 不限制
+  maxSessionMB: parseFloat(args['max-session-mb'] ?? env.AGENT_ROOM_MAX_SESSION_MB ?? '2048') || 0,
   // Claude 同时最多跑几个子 agent（开多了 agent 所在的机器会很卡）；0 不限制
   maxAgents: Math.max(0, parseInt(args['max-agents'] ?? env.AGENT_ROOM_MAX_AGENTS ?? '2', 10) || 0),
 };
@@ -1292,6 +1296,7 @@ function liveFinishTurn(L, triggers, { text = '', isError = false, limitInfo = n
 function liveScheduleIdle() {
   const L = live;
   if (!L || liveBusy() || L.closing) return;
+  if (L.memRestart) return liveClose(); // 内存超限：这一轮做完了，现在重启会话
   clearTimeout(L.idleTimer);
   L.idleTimer = setTimeout(() => {
     if (live === L && !liveBusy()) {
@@ -1314,6 +1319,7 @@ function liveClose() {
 }
 function liveExit(L, code, signal) {
   if (L.buf.trim()) liveLine(L, L.buf);
+  killLeftovers(L);
   if (L !== live) return;
   clearTimeout(L.idleTimer);
   const unanswered = [...L.turn, ...[...L.sent.values()].flat()];
@@ -1653,6 +1659,50 @@ function codexTurnDone(L, turn) {
     liveFinishTurn(L, triggers, { text: final?.text ? `${final.text}\n\n（这一轮被中断）` : '（这一轮被中断，没有完成）' });
   } else liveFinishTurn(L, triggers, { text: final?.text || '' });
   if (live === L) codexFlush(L); // 这一轮快结束时没插进去的消息：开新的一轮接着做
+}
+
+// ---------- 会话内存保护：MCP 插件之类会在常驻会话里越涨越大（实测 TapTap Maker 的 MCP 代理涨到 3.5GB，把整台机器拖死）----------
+// 每 2 分钟统计一次会话进程树（CLI + 它带起来的 MCP 等子进程）的内存，超过 --max-session-mb 就重启会话：
+// 空闲就马上重启，正在干活就等这一轮做完。重启后下次被 @ 时 --resume / thread/resume 接着同一个会话
+let memChecking = false;
+async function checkSessionMemory() {
+  const L = live;
+  if (!L?.child?.pid || !cfg.maxSessionMB || memChecking || L.closing) return;
+  memChecking = true;
+  try {
+    const tree = processTree(await listProcessesAsync(), L.child.pid);
+    if (live !== L) return;
+    L.treeProcs = tree.filter((p) => p.pid !== L.child.pid).map((p) => ({ pid: p.pid, cmd: p.cmd })); // 会话退出时清理遗留的子进程用
+    const mb = Math.round(tree.reduce((s, p) => s + (p.mem || 0), 0) / 1048576);
+    L.treeMB = mb;
+    if (mb <= cfg.maxSessionMB || L.memRestart) return;
+    L.memRestart = true;
+    const top = [...tree].sort((a, b) => b.mem - a.mem)[0];
+    const topText = top ? `，最大的是 ${top.name}（${short(top.cmd, 80)}）${Math.round(top.mem / 1048576)} MB` : '';
+    log(`会话进程树占用 ${mb} MB，超过上限 ${cfg.maxSessionMB} MB${topText}；${liveBusy() ? '这一轮做完后' : '现在'}重启会话`);
+    activity.push({ kind: 'sys', text: `会话（含 MCP 插件等子进程）占用 ${mb} MB，超过上限 ${cfg.maxSessionMB} MB${topText}。${liveBusy() ? '这一轮做完后' : '现在'}重启会话释放内存，上下文会接着续上` });
+    if (!liveBusy()) liveClose();
+  } catch {
+  } finally {
+    memChecking = false;
+  }
+}
+setInterval(checkSessionMemory, parseInt(env.AGENT_ROOM_MEM_CHECK_MS || '120000', 10)).unref?.();
+/** 会话退出后，结束它遗留下来的子进程（Windows 上父进程退出不会带走子进程；MCP 代理之类会变成孤儿继续占内存） */
+async function killLeftovers(L) {
+  if (!L.treeProcs?.length) return;
+  try {
+    const now = await listProcessesAsync();
+    for (const p of L.treeProcs) {
+      const cur = now.get(p.pid);
+      if (!cur || cur.cmd !== p.cmd || p.pid === process.pid) continue; // 已经退出，或者 pid 被别的进程复用了
+      log(`清理会话遗留的子进程 ${p.pid}：${short(p.cmd, 100)}`);
+      try {
+        if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(p.pid), '/T', '/F'], { windowsHide: true });
+        else process.kill(p.pid, 'SIGTERM');
+      } catch {}
+    }
+  } catch {}
 }
 
 // 兜底检查：单轮超过 --timeout 就终止；后台任务长时间没有任何动静就不再等它
