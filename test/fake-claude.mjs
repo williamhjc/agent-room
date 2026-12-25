@@ -2,7 +2,7 @@
 // 测试用的假 claude：按 claude -p --input-format stream-json --output-format stream-json --replay-user-messages 的协议说话。
 // 消息里的标记：[慢:秒] 模拟耗时（期间新来的消息会插进同一轮）· [后台:秒] 起一个后台任务，先结束一轮、做完再出一轮
 //              [崩溃] 进程直接退出 · [额度] 返回额度用完的错误 · [子agent:N] 同时派 N 个子 agent（会跑 --settings 里的 hook）
-//              [找人:名字] 后台任务时的阶段性输出里 @ 这个人
+//              [找人:名字] 后台任务时的阶段性输出里 @ 这个人 · [不用回] 这一轮输出为空 · [静默] 后台任务那一轮输出为空
 // 每次启动把命令行参数追加到 FAKE_CLAUDE_LOG（一行一个 JSON），退出时也记一行
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -104,8 +104,10 @@ async function turn() {
       out({ type: 'result', subtype: 'success', is_error: false, result: `后台完成：${done}` });
       maybeExit();
     }, bgSec * 1000);
-    out({ type: 'result', subtype: 'success', is_error: false, result: `后台跑着：${done}${who ? `，@${who} 你先把测试环境准备好` : ''}` });
-  } else out({ type: 'result', subtype: 'success', is_error: false, result: `收到：${done}` });
+    // [静默] 后台跑着的这一轮什么都不说（等做完再回复）
+    const quiet = texts.some((t) => t.includes('[静默]'));
+    out({ type: 'result', subtype: 'success', is_error: false, result: quiet ? '' : `后台跑着：${done}${who ? `，@${who} 你先把测试环境准备好` : ''}` });
+  } else out({ type: 'result', subtype: 'success', is_error: false, result: texts.some((t) => t.includes('[不用回]')) ? '' : `收到：${done}` });
   busy = false;
   if (queue.length) setImmediate(turn);
   else maybeExit();

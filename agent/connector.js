@@ -376,8 +376,10 @@ async function pump() {
     } else if (e.cancelled) reply = running?.recalled ? '（对应的消息已被撤回，任务已停止）' : null;
     else reply = `⚠️ 执行出错：${e.message.slice(0, 1500)}`;
   }
-  if (reply !== null) post(reply.trim() || '（无输出）', last.id);
-  activity.push({ kind: 'end', text: `本轮结束，用时 ${fmtSpan(Date.now() - runStart)}${reply !== null ? '，已回复到群里' : ''}` });
+  // 输出为空（对方说了"不用回"、已经用 room send 回过了等）：不往群里发"（无输出）"这种没用的消息
+  const said = reply !== null && !!reply.trim();
+  if (said) post(reply.trim(), last.id);
+  activity.push({ kind: 'end', text: `本轮结束，用时 ${fmtSpan(Date.now() - runStart)}${said ? '，已回复到群里' : reply !== null ? '，没有要发到群里的内容' : ''}` });
   activity.flush();
   saveState({ doneTs: last.ts, lastRunEnd: Date.now(), inflight: [] });
   running = null;
@@ -1272,8 +1274,9 @@ function liveFinishTurn(L, triggers, { text = '', isError = false, limitInfo = n
     // 但里面 @ 了人（找人接手 / 请用户确认）就按普通消息发，否则对方收不到
     if (bgLeft && !isError && !/@\S/.test(reply)) post(reply, last?.id, { kind: 'progress' });
     else post(reply, last?.id);
-  } else if (triggers.length) post('（无输出）', last.id);
-  activity.push({ kind: 'end', text: bgLeft ? `本轮结束，还有 ${bgLeft} 个后台任务在跑` : `本轮结束，用时 ${fmtSpan(Date.now() - (L.turnStart || Date.now()))}${reply ? '，已回复到群里' : ''}` });
+  }
+  // 输出为空：对方说了"不用回"，或者活还在后台跑、等做完的那一轮才回复——都不往群里发"（无输出）"
+  activity.push({ kind: 'end', text: `${bgLeft ? `本轮结束，还有 ${bgLeft} 个后台任务在跑` : `本轮结束，用时 ${fmtSpan(Date.now() - (L.turnStart || Date.now()))}`}${reply ? '，已回复到群里' : '，没有要发到群里的内容'}` });
   activity.flush();
   if (triggers.length) saveState({ doneTs: Math.max(state.doneTs || 0, ...triggers.map((m) => m.ts)), lastRunEnd: Date.now(), inflight: notIn(state.inflight, triggers) });
   liveSync();

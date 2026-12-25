@@ -904,3 +904,22 @@ test('历史清理：过期附件被删掉，消息里标成"已过期清理"；
   assert.deepEqual(m.attachments.map((a) => [a.name, !!a.expired]), [['old.png', true], ['new.png', false]]);
   user.ws.close();
 });
+
+test('输出为空的一轮不往群里发"（无输出）"：对方说不用回、活还在后台跑时都不发，做完再正常回复', async () => {
+  const { project, tok } = await newProject([{ name: 'Alice', type: 'claude', role: '开发' }]);
+  const user = await userClient(project.id);
+  start(['agent/connector.js', '--server', WSURL, '--project', project.id, '--agent', 'Alice', '--token', tok.Alice, '--workdir', path.join(tmp, 'wd-empty'), '--bin', path.resolve('test/fake-claude.mjs'), '--progress-interval', '0', '--usage-interval', '0']);
+  await waitFor(() => user.presence.find((a) => a.name === 'Alice' && a.online));
+  // 对方说"这条不用回"：这一轮输出为空，群里什么都不发
+  user.say('@Alice [不用回] 好的，任务X 这条不用回');
+  await waitFor(() => user.acts.find((e) => e.agent === 'Alice' && e.kind === 'end' && /没有要发到群里的内容/.test(e.text)), 10000);
+  await sleep(500);
+  assert.equal(user.msgs.filter((m) => m.from === 'Alice').length, 0);
+  // 活放到后台、这一轮先空着结束：不发"（无输出）"，后台做完后正常回复
+  user.say('@Alice [后台:1][静默] 任务Y');
+  const r = await waitFor(() => user.msgs.find((m) => m.from === 'Alice'), 10000);
+  assert.equal(r.text, '后台完成：任务Y');
+  await sleep(500);
+  assert.ok(!user.msgs.some((m) => m.from === 'Alice' && /无输出/.test(m.text)));
+  user.ws.close();
+});
