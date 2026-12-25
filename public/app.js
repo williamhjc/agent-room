@@ -374,7 +374,9 @@ function renderAttachments(list) {
   if (!list?.length) return '';
   return `<div class="atts">${list
     .map((a) =>
-      a.type === 'image'
+      a.expired
+        ? `<span class="att-file expired" title="附件只保留一段时间，过期已自动清理">📎 ${esc(a.name)} <span class="muted small">已过期清理</span></span>`
+        : a.type === 'image'
         ? `<img src="${esc(a.url)}" alt="${esc(a.name)}" title="${esc(a.name)}" loading="lazy" data-zoom />`
         : `<a class="att-file" href="${esc(a.url)}?download=1&name=${encodeURIComponent(a.name)}" target="_blank" rel="noopener">📄 ${esc(a.name)} <span class="muted small">${fmtSize(a.size)}</span></a>`
     )
@@ -1220,23 +1222,39 @@ $('#scrim').onclick = () => {
   $('#sidebar').classList.remove('open');
   $('#members').classList.remove('open');
 };
-// iOS Safari：100vh 含地址栏、弹出键盘时页面不缩小还会整体上推。按 visualViewport 实际可见区域布局，输入框始终贴在键盘上方
+// 手机弹出输入法时，整个页面按"实际看得见的区域"重新布局，输入框始终贴在键盘上方：
+// - iOS Safari：100vh 含地址栏，弹键盘时窗口高度不变，只有 visualViewport 变小，还会把整页往上推
+// - 安卓 Chrome（加了 interactive-widget=resizes-content）、微信 / QQ 等内置浏览器：弹键盘时是窗口高度变小，
+//   而且不一定触发 visualViewport 事件
+// 所以取两者较小的那个，并在输入框获得焦点后、键盘动画期间多量几次（iOS 的事件常常在键盘还没完全弹出时就触发）
 (() => {
   const vv = window.visualViewport;
-  if (!vv) return;
   const root = document.documentElement.style;
   let raf = 0;
   const fit = () => {
     raf = 0;
-    if (Math.abs(vv.scale - 1) > 0.01) return; // 用户双指缩放时不跟随
+    if (vv && vv.scale > 1.01) return; // 用户双指放大看东西时不跟随
     const stick = !$('#messages').classList.contains('hidden') && isAtBottom();
-    root.setProperty('--app-h', `${Math.round(vv.height)}px`);
-    root.setProperty('--app-top', `${Math.max(0, Math.round(vv.offsetTop))}px`);
+    const h = Math.min(vv ? vv.height : innerHeight, innerHeight);
+    root.setProperty('--app-h', `${Math.round(h)}px`);
+    root.setProperty('--app-top', `${vv ? Math.max(0, Math.round(vv.offsetTop)) : 0}px`);
     if (stick) scrollBottom();
   };
   const req = () => raf || (raf = requestAnimationFrame(fit));
-  vv.addEventListener('resize', req);
-  vv.addEventListener('scroll', req);
+  vv?.addEventListener('resize', req);
+  vv?.addEventListener('scroll', req);
+  addEventListener('resize', req);
+  addEventListener('orientationchange', () => setTimeout(fit, 300));
+  input.addEventListener('focus', () => {
+    for (const ms of [50, 250, 500, 800, 1200]) {
+      setTimeout(() => {
+        if (document.activeElement !== input) return;
+        if (scrollY) scrollTo(0, 0); // Safari 会把整页推上去，推回来，让布局按可见区域重新摆
+        fit();
+      }, ms);
+    }
+  });
+  input.addEventListener('blur', () => setTimeout(fit, 300));
   fit();
 })();
 

@@ -549,6 +549,22 @@ function checkAcks() {
 }
 setInterval(checkAcks, ACK_CHECK_MS).unref();
 
+// ---------- 历史清理：附件默认留 7 天、聊天记录留 30 天（环境变量可改，0 不清理），启动 1 分钟后清一次，之后每 6 小时 ----------
+const UPLOAD_KEEP_DAYS = parseFloat(process.env.UPLOAD_KEEP_DAYS ?? '7');
+const MESSAGE_KEEP_DAYS = parseFloat(process.env.MESSAGE_KEEP_DAYS ?? '30');
+function pruneHistory() {
+  try {
+    const s = store.pruneHistory({ uploadKeepMs: UPLOAD_KEEP_DAYS * 86400_000, messageKeepMs: MESSAGE_KEEP_DAYS * 86400_000 });
+    if (s.files || s.messages) console.log(`[${new Date().toLocaleString('zh-CN', { hour12: false })}] [agent-room] 历史清理：删除 ${s.files} 个过期附件（${Math.round(s.bytes / 1048576)} MB）、${s.messages} 条过期聊天记录`);
+    return s;
+  } catch (e) {
+    logErr('历史清理失败：', e.message);
+    return { error: e.message };
+  }
+}
+setTimeout(pruneHistory, parseInt(process.env.PRUNE_DELAY_MS || '60000', 10)).unref();
+setInterval(pruneHistory, 6 * 3600_000).unref();
+
 // ---------- HTTP ----------
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -663,6 +679,11 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { authRequired: !!ADMIN_TOKEN, publicUrl: process.env.PUBLIC_URL || '' });
   }
   if (parts[1] === 'bark-test' && req.method === 'POST') return barkTest(req, res);
+  if (parts[1] === 'prune' && req.method === 'POST') {
+    // 立即清理一次过期附件和聊天记录（平时每 6 小时自动清理）
+    if (!authOf(req, null)?.admin) return sendJson(res, 401, { error: '未授权：请输入正确的访问令牌' });
+    return sendJson(res, 200, { ...pruneHistory(), uploadKeepDays: UPLOAD_KEEP_DAYS, messageKeepDays: MESSAGE_KEEP_DAYS });
+  }
   if (parts[1] === 'trash') {
     // 回收站：GET /api/trash 列出最近删除的项目；POST /api/trash/<trashId>/restore 恢复
     if (!authOf(req, null)?.admin) return sendJson(res, 401, { error: '未授权：请输入正确的访问令牌' });

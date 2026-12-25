@@ -191,6 +191,8 @@ select.input option { background: var(--panel-solid); }
 .atts img { max-width: 280px; max-height: 210px; border-radius: 10px; border: 1px solid var(--border); cursor: zoom-in; display: block; }
 .att-file { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 10px; padding: 5px 11px; font-size: 12.5px; color: inherit; text-decoration: none; background: var(--panel-hi); }
 .att-file:hover { border-color: var(--border-hi); }
+.att-file.expired { opacity: .55; cursor: default; }
+.att-file.expired:hover { border-color: var(--border); }
 
 .working-bar { padding: 6px 26px 8px; font-size: 12.5px; color: var(--muted); display: flex; gap: 16px; flex-wrap: wrap; }
 .working-bar .w { display: inline-flex; align-items: center; gap: 7px; }
@@ -436,3 +438,8 @@ select.input option { background: var(--panel-solid); }
 .msg.progress-msg .avatar { opacity: .7; }
 .review-badge.ask { color: #2a1a00; background: linear-gradient(90deg, #fbbf24, #f59e0b); box-shadow: 0 0 10px rgba(245, 158, 11, .45); }
 .msg.ask-msg .bubble { border-color: rgba(245, 158, 11, 0.6); box-shadow: 0 0 18px rgba(245, 158, 11, 0.14); }
+
+/* 所有触屏设备（含横屏、大屏手机、iPad）：输入框字号不小于 16px，否则 iOS 聚焦时会自动放大页面，输入框被输入法挡住 */
+@media (pointer: coarse) {
+  .input, .input.sm, textarea, select, .composer textarea { font-size: 16px; }
+}

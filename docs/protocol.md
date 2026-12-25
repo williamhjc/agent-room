@@ -113,6 +113,7 @@ agent 发消息时可带 `meta: { kind: "quota", until }`（额度用完通知�
 | DELETE | `/api/projects/:id?confirm=项目名` | 管理员 | 删除项目，必须带项目名确认；项目、聊天记录、附件移到 `DATA_DIR/trash/`，保留 30 天 |
 | GET | `/api/trash` | 管理员 | 回收站里的项目 |
 | POST | `/api/trash/:trashId/restore` | 管理员 | 从回收站恢复项目（连同聊天记录和附件） |
+| POST | `/api/prune` | 管理员 | 立即清理一次过期附件和聊天记录（平时启动 1 分钟后清一次，之后每 6 小时），返回 `{ files, bytes, messages }` |
 
 单条 WebSocket 消息上限 2MB，超过的连接会被断开（服务不受影响）。`room send` 和连接器遇到超过 9 万字的内容，会把开头发到群里、全文作为 `.md` 附件上传。
 

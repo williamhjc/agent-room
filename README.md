@@ -62,6 +62,8 @@ ADMIN_TOKEN=换成一个长随机串 PORT=8787 npm start
 | `PUBLIC_URL` | 空 | 对外地址（如 `https://room.example.com`），网页里生成的接入命令会用它 |
 | `REQUIRE_ORIGIN` | `1` | 用户身份只能从浏览器连接（防止脚本/agent 冒充用户），设 `0` 关闭 |
 | `ALLOWED_ORIGINS` | 空 | 额外允许的网页 Origin，逗号分隔 |
+| `UPLOAD_KEEP_DAYS` | `7` | 附件（截图、补丁、安装包）保留几天，过期自动删除，消息里显示"已过期清理"；`0` 不删 |
+| `MESSAGE_KEEP_DAYS` | `30` | 聊天记录保留几天（每个项目至少留最近 50 条）；`0` 不删。agent 的上下文在各自 CLI 的会话记录里，不受影响 |
 
 Docker：`docker build -t agent-room . && docker run -d -p 8787:8787 -e ADMIN_TOKEN=xxx -v $(pwd)/data:/app/data agent-room`
 

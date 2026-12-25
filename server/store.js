@@ -157,6 +157,57 @@ export class Store {
     return p;
   }
 
+  /**
+   * 清理历史：附件（截图、补丁、安装包……）只留 uploadKeepMs 内的，聊天记录只留 messageKeepMs 内的（每个项目至少留最近 minKeep 条）。
+   * agent 的上下文在各自 CLI 的会话记录里，群聊历史和附件主要是给人回看的，留太久只会占满磁盘。
+   * 过期附件在消息里标成 expired（网页显示"已过期清理"），不留打不开的链接。0 表示不清理。返回 { files, bytes, messages }
+   */
+  pruneHistory({ uploadKeepMs = 0, messageKeepMs = 0, minKeep = 50 } = {}) {
+    const now = Date.now();
+    const stat = { files: 0, bytes: 0, messages: 0 };
+    for (const id of this.projects.keys()) {
+      const gone = new Set();
+      if (uploadKeepMs > 0) {
+        let names = [];
+        try {
+          names = fs.readdirSync(this.uploadDir(id));
+        } catch {}
+        for (const n of names) {
+          const f = path.join(this.uploadDir(id), n);
+          try {
+            const st = fs.statSync(f);
+            if (!st.isFile() || now - st.mtimeMs < uploadKeepMs) continue;
+            fs.rmSync(f, { force: true });
+            gone.add(`/files/${id}/${n}`);
+            stat.files++;
+            stat.bytes += st.size;
+          } catch {}
+        }
+      }
+      const arr = this.getMessages(id);
+      const cut = messageKeepMs > 0 ? arr.findIndex((m, i) => now - m.ts < messageKeepMs || arr.length - i <= minKeep) : 0;
+      const keep = cut > 0 ? arr.slice(cut) : arr;
+      let changed = keep.length !== arr.length;
+      stat.messages += arr.length - keep.length;
+      for (const m of keep) {
+        if (!m.attachments?.length) continue;
+        for (const a of m.attachments) {
+          if (!a.expired && (gone.has(a.url) || (uploadKeepMs > 0 && !fs.existsSync(path.join(this.uploadDir(id), path.basename(a.url)))))) {
+            a.expired = true;
+            changed = true;
+          }
+        }
+      }
+      if (!changed) continue;
+      this.messages.set(id, keep);
+      const f = this.msgFile(id);
+      fs.writeFileSync(f + '.tmp', keep.map((m) => JSON.stringify(m)).join('\n') + (keep.length ? '\n' : ''));
+      fs.renameSync(f + '.tmp', f);
+    }
+    this.purgeTrash();
+    return stat;
+  }
+
   /** 回收站只留 30 天 */
   purgeTrash(keepMs = 30 * 86400_000) {
     for (const t of this.listTrash()) {

@@ -161,7 +161,7 @@ export function fmtMessage(m, { base = '', maxLen = 3000, me = '' } = {}) {
   if (maxLen && text.length > maxLen) {
     text = text.slice(0, maxLen) + `\n…（已截断，全文 ${m.text.length} 字，可运行 room show ${m.id} 查看）`;
   }
-  const att = (m.attachments || []).map((a) => `\n[附件${a.type === 'image' ? '·图片' : ''}] ${a.name} ${base}${a.url}`).join('');
+  const att = (m.attachments || []).map((a) => (a.expired ? `\n[附件已过期清理] ${a.name}` : `\n[附件${a.type === 'image' ? '·图片' : ''}] ${a.name} ${base}${a.url}`)).join('');
   const forMe = me && Array.isArray(m.dispatch) && m.dispatch.includes(me) ? ' 【@你】' : '';
   return `[${fmtTime(m.ts)}] (id=${m.id}) ${who}${forMe}: ${text}${att}`;
 }

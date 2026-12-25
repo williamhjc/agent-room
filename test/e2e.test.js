@@ -881,3 +881,26 @@ test('重启补做：交给 CLI 还没回复的任务会补做；CLI 中途用 r
   await waitFor(() => !JSON.parse(fs.readFileSync(sf, 'utf8')).inflight.length, 5000); // 回复后从 inflight 移除
   user.ws.close();
 });
+
+test('历史清理：过期附件被删掉，消息里标成"已过期清理"；新附件不受影响', async () => {
+  const { project } = await newProject([{ name: 'Alice', type: 'claude', role: '开发' }]);
+  const user = await userClient(project.id);
+  const up = (name) =>
+    fetch(`${BASE}/api/projects/${project.id}/uploads?name=${encodeURIComponent(name)}`, { method: 'POST', headers: { Authorization: 'Bearer secret', 'Content-Type': 'image/png' }, body: Buffer.from('fakepng') }).then((r) => r.json());
+  const { attachment: oldAtt } = await up('old.png');
+  const { attachment: newAtt } = await up('new.png');
+  user.say('两张图', { attachments: [oldAtt, newAtt] });
+  await waitFor(() => user.msgs.find((m) => m.text === '两张图'));
+  // 把 old.png 的修改时间改成 10 天前（默认附件留 7 天）
+  const oldFile = path.join(tmp, 'data', 'uploads', project.id, path.basename(oldAtt.url));
+  const tenDaysAgo = new Date(Date.now() - 10 * 86400e3);
+  fs.utimesSync(oldFile, tenDaysAgo, tenDaysAgo);
+  const r = await api('/api/prune', { method: 'POST' });
+  assert.ok(r.files >= 1 && r.uploadKeepDays === 7);
+  assert.ok(!fs.existsSync(oldFile));
+  assert.equal((await fetch(BASE + newAtt.url)).status, 200, '新附件还在');
+  const { messages } = await api(`/api/projects/${project.id}/messages`);
+  const m = messages.find((x) => x.text === '两张图');
+  assert.deepEqual(m.attachments.map((a) => [a.name, !!a.expired]), [['old.png', true], ['new.png', false]]);
+  user.ws.close();
+});
