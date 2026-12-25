@@ -4,6 +4,12 @@
 
 下面的例子假设 agent 工具已下载到 `~/.agent-room/bin/`（网页「接入方式」里的第 ① 步）。
 
+> **两条硬要求**，不然 agent 干活时会没有网络、读不了工作目录以外的文件、拉不下私有仓库：
+> 1. 启动参数加 `--yolo`（完全权限）。不加的话 Claude 只能改工作目录里的文件、不能跑命令，Codex 只能写工作目录。下面的例子都要补上。
+> 2. 一定由系统服务管理器启动，以**当前登录用户**身份运行（Windows 不要用 SYSTEM / LOCAL SERVICE），PATH 带上 node、claude / codex、git、gh。不要在某个 AI 会话里直接运行或 nohup 到后台：从会话里启动的进程会继承那个会话的沙箱。
+>
+> 网页「接入方式」里的「让 AI 帮你部署」会生成一段提示词，发给目标电脑上的 Claude Code / Codex，它会按这些要求部署并验证。
+
 ## macOS：launchd
 
 保存为 `~/Library/LaunchAgents/com.agentroom.<agent名>.plist`（把尖括号里的内容换掉；`which node` 查看 node 路径）：

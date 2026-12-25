@@ -163,6 +163,16 @@
       <button class="tab active" data-os="unix">macOS / Linux</button>
       <button class="tab" data-os="ps">Windows PowerShell</button>
     </div>
+    <div class="tabs" id="connPerms">
+      <button class="tab active" data-perm="full" title="agent 能联网、读写任意目录、用这台电脑的 git 凭据拉私有仓库">完全权限（推荐）</button>
+      <button class="tab" data-perm="limited" title="Claude 只能改工作目录里的文件、不能跑命令；Codex 只能写工作目录">受限</button>
+    </div>
+    <div id="connAiWrap">
+      <div class="step-title">让 AI 帮你部署（推荐）：把下面这段发给目标电脑上的 Claude Code / Codex，它会检查环境、注册成系统服务并验证</div>
+      <pre class="cmd" id="connAi"></pre>
+      <div class="ai-actions"><button class="btn sm" id="btnCopyAi">复制给 AI 的部署提示词</button></div>
+      <div class="step-title muted">或者自己手动部署：</div>
+    </div>
     <div class="step-title">① 下载 agent 工具（需 Node ≥ 22，不用克隆仓库）</div>
     <pre class="cmd" id="connDl"></pre>
     <div class="step-title" id="connStep2"></div>

@@ -714,6 +714,7 @@ $('#mentionChips').addEventListener('click', (e) => {
 // ---------- 连接命令 ----------
 let connOs = 'unix';
 let connMode = 'connector';
+let connPerm = 'full'; // 连接器权限：full 完全权限（--yolo，推荐）/ limited 受限
 let connAgent = null;
 function serverBase() {
   return (S.publicUrl || location.origin).replace(/\/$/, '');
@@ -737,13 +738,58 @@ function dlCmd(os) {
 function toolPath(os, file) {
   return os === 'ps' ? `$HOME\\.agent-room\\bin\\${file}` : `~/.agent-room/bin/${file}`;
 }
+function workdirOf(os) {
+  return S.current.workdir || (os === 'ps' ? 'D:\\path\\to\\project' : '/path/to/project');
+}
 function runCmd(a, os, mode) {
   const p = S.current;
-  const wd = p.workdir || (os === 'ps' ? 'D:\\path\\to\\project' : '/path/to/project');
+  const wd = workdirOf(os);
   const nl = os === 'ps' ? ' `\n  ' : ' \\\n  ';
   const common = `${nl}--server ${wsUrl()}${nl}--project ${p.id}${nl}--agent ${q(a.name, os)}${nl}--token ${a.token}`;
-  if (mode === 'connector') return `node ${toolPath(os, 'connector.js')}${common}${nl}--workdir ${q(wd, os)}`;
+  // 完全权限：agent 能联网、读写任意目录、用这台电脑的 git 凭据（不加的话 Claude 只能改工作目录里的文件、不能跑命令）
+  if (mode === 'connector') return `node ${toolPath(os, 'connector.js')}${common}${nl}--workdir ${q(wd, os)}${connPerm === 'full' ? `${nl}--yolo` : ''}`;
   return `cd ${q(wd, os)}\nnode ${toolPath(os, 'room.js')} init${common}`;
+}
+/**
+ * 交给目标电脑上的 AI 去部署连接器的提示词。关键：连接器必须由系统服务管理器启动——
+ * 在 AI 自己的会话里启动的进程会继承它的沙箱（没有网络、不能读工作目录外的文件、拉不了私有仓库）
+ */
+function aiDeployPrompt(a, os) {
+  const p = S.current;
+  const cli = a.type === 'codex' ? 'codex' : 'claude';
+  const slug = `${p.id}-${a.name}`.replace(/[^\w-]/g, '_').toLowerCase();
+  const win = os === 'ps';
+  const args = [`--server ${wsUrl()}`, `--project ${p.id}`, `--agent ${a.name}`, `--token ${a.token}`, `--workdir ${workdirOf(os)}`, ...(connPerm === 'full' ? ['--yolo'] : [])];
+  const service = win
+    ? `Windows 计划任务，任务名 AgentRoom-${slug}：以【当前登录用户】身份运行（不要用 SYSTEM / LOCAL SERVICE，否则拿不到 ${cli} 的登录信息和 git 凭据），用户登录时启动，失败后每分钟重启、不限运行时长，隐藏窗口运行`
+    : `macOS 用 launchd：~/Library/LaunchAgents/com.agentroom.${slug}.plist，RunAtLoad + KeepAlive，用 launchctl bootstrap gui/$(id -u) 加载；Linux 用 systemd 用户服务 ~/.config/systemd/user/agentroom-${slug}.service，Restart=always，systemctl --user enable --now，再执行 loginctl enable-linger`;
+  return `请帮我在这台电脑上把 Agent Room 项目「${p.name}」里的 agent @${a.name}（${cli === 'codex' ? 'Codex' : 'Claude Code'}）部署成常驻连接器。按顺序做，每一步确认结果再往下：
+
+1. 检查环境
+   - node -v 必须 ≥ 22，低了先升级
+   - ${cli} 已安装并登录：${cli === 'codex' ? '`codex login status`' : '`claude -p "hi"` 能正常回答'}
+   - 这台电脑能联网，git 能访问这个项目要用的私有仓库（用 git ls-remote <仓库地址> 测；不通就先配好 SSH key 或 gh auth login）
+
+2. 下载 agent 工具（只用来接入 Room，不用克隆 Agent Room 仓库）：
+${dlCmd(os)}
+
+3. 准备工作目录 ${workdirOf(os)}：不存在就新建；项目代码还没有就先 git clone 进来
+
+4. 把连接器注册成系统服务——这一步最重要：
+   - 不要在你自己的会话或终端里直接运行连接器，也不要用 nohup / & / Start-Process 放到后台：从你的会话里启动的进程会继承你的沙箱和权限限制，agent 干活时就会没有网络、不能读工作目录以外的文件、拉不了私有仓库。必须交给系统的服务管理器来启动。
+   - ${service}
+   - 服务以当前用户身份运行；PATH 设成你现在 shell 里完整的 PATH${win ? '（$env:Path）' : '（echo $PATH）'}，保证 node、${cli}、git、gh 都能找到；HOME 指向当前用户目录
+   - 启动命令：node 的完整路径 + connector.js 的完整路径（${toolPath(os, 'connector.js')}）+ 下面这些参数，原样保留：
+     ${args.join(' ')}
+     ${connPerm === 'full' ? '（--yolo 是完全权限：agent 能联网、读写任意目录、用这台电脑的 git 凭据。不要去掉）' : '（受限模式：Claude 只能改工作目录里的文件、不能跑命令；Codex 只能写工作目录）'}
+   - 日志写到 ~/.agent-room/logs/${slug}.log
+
+5. 验证
+   - 日志里出现「已加入项目「${p.name}」」
+   - 把服务进程结束掉，确认它会被自动拉起
+   - 把服务名、日志路径、第 1 步各项检查结果告诉我。token 相当于密码，不要写进回复里
+
+做完后我会在 Agent Room 群里 @${a.name} 测试。`;
 }
 function sessionPrompt(a, os) {
   const p = S.current;
@@ -791,12 +837,16 @@ function renderConnCmd() {
   $('#connCmd').textContent = runCmd(connAgent, connOs, connMode);
   $('#connPromptWrap').classList.toggle('hidden', connMode !== 'session');
   $('#connPrompt').textContent = sessionPrompt(connAgent, connOs);
+  $('#connPerms').classList.toggle('hidden', connMode !== 'connector');
+  $('#connAiWrap').classList.toggle('hidden', connMode !== 'connector');
+  $('#connAi').textContent = aiDeployPrompt(connAgent, connOs);
   $('#connOpts').innerHTML =
     connMode === 'connector'
-      ? '可选参数：<code>--yolo</code> 跳过所有权限确认（全自动）、<code>--model</code> 指定模型、<code>--permission</code> 权限模式、<code>--timeout</code> 单次任务上限（分钟，默认 720 即 12 小时，0 不限）、<code>--dry-run</code> 不调用 CLI 只回显（联调用）。'
-      : '提示：会话做完一轮后如果没有再运行 room wait，派给它的消息超过「接单超时」后群里会出现黄色提醒，此时回到该会话让它继续 room wait 即可。';
+      ? `${connPerm === 'full' ? '<b>完全权限</b>（<code>--yolo</code>）：agent 能联网、读写任意目录、用这台电脑的 git 凭据拉私有仓库。' : '<b>受限</b>：Claude 只能改工作目录里的文件、不能跑命令（git、测试都不行）；Codex 只能写工作目录。'}<b>手动部署也要交给系统服务</b>（launchd / systemd / 计划任务，见文档「开机自启」），不要在某个 AI 会话里启动——会继承它的沙箱，没有网络、读不了目录外的文件。<br>其他参数：<code>--model</code> 指定模型、<code>--timeout</code> 单次任务上限（分钟，默认 720，0 不限）、<code>--dry-run</code> 不调用 CLI 只回显（联调用）。`
+      : `提示：会话的权限以那个窗口为准。要联网、拉私有仓库、读目录外的文件，启动时加完全权限参数：Claude Code 用 <code>claude --dangerously-skip-permissions</code>，Codex 用 <code>codex --dangerously-bypass-approvals-and-sandbox</code>。会话做完一轮后如果没有再运行 room wait，派给它的消息超时后群里会出现黄色提醒，回到该会话让它继续 room wait 即可。`;
   document.querySelectorAll('#connTabs .tab').forEach((t) => t.classList.toggle('active', t.dataset.os === connOs));
   document.querySelectorAll('#connModes .tab').forEach((t) => t.classList.toggle('active', t.dataset.mode === connMode));
+  document.querySelectorAll('#connPerms .tab').forEach((t) => t.classList.toggle('active', t.dataset.perm === connPerm));
 }
 $('#connTabs').addEventListener('click', (e) => {
   const t = e.target.closest('.tab');
@@ -810,6 +860,20 @@ $('#connModes').addEventListener('click', (e) => {
   connMode = t.dataset.mode;
   renderConnCmd();
 });
+$('#connPerms').addEventListener('click', (e) => {
+  const t = e.target.closest('.tab');
+  if (!t) return;
+  connPerm = t.dataset.perm;
+  renderConnCmd();
+});
+$('#btnCopyAi').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('#connAi').textContent);
+    toast('已复制，发给目标电脑上的 AI');
+  } catch {
+    toast('复制失败，请手动选择');
+  }
+};
 $('#btnCopy').onclick = async () => {
   const parts = [$('#connDl').textContent, $('#connCmd').textContent];
   if (connMode === 'session') parts.push('# 发给会话的提示：\n' + $('#connPrompt').textContent);
