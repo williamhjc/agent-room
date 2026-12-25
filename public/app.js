@@ -109,32 +109,67 @@ function showEmpty() {
   $('#app').classList.add('no-members');
   renderProjectList();
 }
-async function openProject(id) {
-  try {
-    const { project, presence } = await api(`/api/projects/${id}`);
-    S.current = project;
-    S.presence = presence;
-  } catch (e) {
-    toast(e.message);
-    location.hash = '';
-    return;
-  }
+// 切项目时先用上次看过的内容（或项目列表里的信息）立刻画出来，同时连 WebSocket、拉完整项目，
+// 新数据到了再替换——服务器忙的时候不用对着空白页等
+const viewCache = new Map(); // projectId -> { project, presence, messages, hasMore, activity }
+let openSeq = 0;
+function saveView() {
+  if (!S.current || S.wsProject !== S.current.id) return;
+  viewCache.set(S.current.id, {
+    project: S.current,
+    presence: S.presence,
+    messages: S.messages.slice(-200),
+    hasMore: S.hasMore || S.messages.length > 200,
+    activity: S.activity,
+  });
+}
+function showProjectView() {
   $('#emptyState').classList.add('hidden');
   for (const s of ['#chatHead', '#messages', '#composer', '#members']) $(s).classList.remove('hidden');
   $('#app').classList.remove('no-members');
-  if (S.wsProject !== id) {
-    S.activity = new Map(); // 换项目：执行过程等 welcome 带过来
-    S.lastOut = new Map();
-  }
   renderHeader();
   renderMembers();
   renderChips();
   renderProjectList();
-  if (S.wsProject !== id) {
-    S.messages = [];
-    $('#messages').innerHTML = '';
-    connectWs(id);
+}
+async function openProject(id) {
+  const seq = ++openSeq;
+  const switching = S.wsProject !== id;
+  if (switching) {
+    saveView();
+    const c = viewCache.get(id);
+    const brief = S.projects.find((x) => x.id === id);
+    if (c || brief) {
+      S.current = c?.project || brief;
+      S.presence = c?.presence || [];
+      S.messages = c?.messages || [];
+      S.hasMore = c?.hasMore || false;
+      S.activity = c?.activity || new Map();
+      S.lastOut = new Map();
+      memberListKey = '';
+      showProjectView();
+      if (S.messages.length) renderMessages(true);
+      else $('#messages').innerHTML = '<div class="muted small" style="padding:16px">加载中…</div>';
+    } else {
+      S.messages = [];
+      S.activity = new Map();
+      S.lastOut = new Map();
+      $('#messages').innerHTML = '';
+    }
+    connectWs(id); // 和下面拉项目详情同时进行
   }
+  try {
+    const { project, presence } = await api(`/api/projects/${id}`);
+    if (seq !== openSeq) return; // 已经又切到别的项目了
+    S.current = project;
+    S.presence = presence;
+  } catch (e) {
+    if (seq !== openSeq) return;
+    toast(e.message);
+    location.hash = '';
+    return;
+  }
+  showProjectView();
   $('#input').focus();
 }
 
@@ -759,7 +794,12 @@ function aiDeployPrompt(a, os) {
   const cli = a.type === 'codex' ? 'codex' : 'claude';
   const slug = `${p.id}-${a.name}`.replace(/[^\w-]/g, '_').toLowerCase();
   const win = os === 'ps';
-  const args = [`--server ${wsUrl()}`, `--project ${p.id}`, `--agent ${a.name}`, `--token ${a.token}`, `--workdir ${workdirOf(os)}`, ...(connPerm === 'full' ? ['--yolo'] : [])];
+  // 项目没设工作目录时不能给占位路径（AI 会照着在 D:\ 之类不存在的地方新建目录），改成让 AI 按用户要求定目录
+  const wd = p.workdir || '<工作目录的绝对路径>';
+  const args = [`--server ${wsUrl()}`, `--project ${p.id}`, `--agent ${a.name}`, `--token ${a.token}`, `--workdir ${wd}`, ...(connPerm === 'full' ? ['--yolo'] : [])];
+  const wdStep = p.workdir
+    ? `3. 工作目录用 ${p.workdir}（项目里设定的）。这个目录不存在时先问我放在哪，不要自己新建；目录在但项目代码还没有，就先 git clone 进来`
+    : `3. 确定工作目录：我在这次对话里指定了目录就用我指定的；没指定就用你这次对话的启动目录（当前工作目录，${win ? '用 (Get-Location).Path' : '用 pwd'} 取绝对路径）。不要自己另找或新建别的目录（比如 D 盘下随便建一个）。项目代码还没有就先 git clone 到这个目录里。下面命令里的 <工作目录的绝对路径> 换成它`;
   const service = win
     ? `Windows 计划任务，任务名 AgentRoom-${slug}：以【当前登录用户】身份运行（不要用 SYSTEM / LOCAL SERVICE，否则拿不到 ${cli} 的登录信息和 git 凭据），用户登录时启动，失败后每分钟重启、不限运行时长，隐藏窗口运行`
     : `macOS 用 launchd：~/Library/LaunchAgents/com.agentroom.${slug}.plist，RunAtLoad + KeepAlive，用 launchctl bootstrap gui/$(id -u) 加载；Linux 用 systemd 用户服务 ~/.config/systemd/user/agentroom-${slug}.service，Restart=always，systemctl --user enable --now，再执行 loginctl enable-linger`;
@@ -773,7 +813,7 @@ function aiDeployPrompt(a, os) {
 2. 下载 agent 工具（只用来接入 Room，不用克隆 Agent Room 仓库）：
 ${dlCmd(os)}
 
-3. 准备工作目录 ${workdirOf(os)}：不存在就新建；项目代码还没有就先 git clone 进来
+${wdStep}
 
 4. 把连接器注册成系统服务——这一步最重要：
    - 不要在你自己的会话或终端里直接运行连接器，也不要用 nohup / & / Start-Process 放到后台：从你的会话里启动的进程会继承你的沙箱和权限限制，agent 干活时就会没有网络、不能读工作目录以外的文件、拉不了私有仓库。必须交给系统的服务管理器来启动。
@@ -787,7 +827,7 @@ ${dlCmd(os)}
 5. 验证
    - 日志里出现「已加入项目「${p.name}」」
    - 把服务进程结束掉，确认它会被自动拉起
-   - 把服务名、日志路径、第 1 步各项检查结果告诉我。token 相当于密码，不要写进回复里
+   - 把服务名、工作目录、日志路径、第 1 步各项检查结果告诉我。token 相当于密码，不要写进回复里
 
 做完后我会在 Agent Room 群里 @${a.name} 测试。`;
 }

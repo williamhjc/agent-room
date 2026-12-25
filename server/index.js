@@ -814,7 +814,14 @@ const server = http.createServer(async (req, res) => {
 
 // ---------- WebSocket ----------
 // 协议见 docs/protocol.md
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_WS_PAYLOAD });
+// 压缩大于 4KB 的消息（主要是进项目时的 welcome：聊天记录 + 执行过程，几百 KB 的 JSON 压完只剩一成多），
+// 手机网络下切项目快很多。不保留压缩上下文，每条连接不额外常驻内存
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  maxPayload: MAX_WS_PAYLOAD,
+  perMessageDeflate: { threshold: 4096, serverNoContextTakeover: true, clientNoContextTakeover: true, zlibDeflateOptions: { level: 6 } },
+});
 wss.on('error', (e) => logErr('WebSocket 服务出错：', e.message));
 
 wss.on('connection', (ws, req) => {
