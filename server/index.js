@@ -288,6 +288,32 @@ function presence(projectId) {
     };
   });
 }
+/**
+ * 群里有没有等用户处理的消息：用户最后一次发言之后，agent 发的「可以验收了」（review）/「需要你确认」（ask）。
+ * 用户在群里回了话就算处理过了。网页左侧项目列表据此显示小红点
+ */
+function attentionOf(projectId) {
+  const list = store.getMessages(projectId);
+  let ts = 0;
+  let ask = 0;
+  let review = 0;
+  for (let i = list.length - 1, n = 0; i >= 0 && n < 500; i--, n++) {
+    const m = list[i];
+    if (m.recalled) continue;
+    if (m.fromType === 'user') break;
+    if (m.meta?.kind === 'review' || m.meta?.kind === 'ask') {
+      if (m.meta.kind === 'ask') ask++;
+      else review++;
+      if (!ts) ts = m.ts;
+    }
+  }
+  return ask || review ? { ts, ask, review } : null;
+}
+/** 通知所有打开着网页的用户（不管在看哪个项目）某个项目的待处理状态变了 */
+function broadcastAttention(projectId) {
+  const raw = JSON.stringify({ type: 'attention', projectId, attention: attentionOf(projectId) });
+  for (const r of rooms.values()) for (const ws of r.users) if (ws.readyState === 1) ws.send(raw);
+}
 function broadcast(projectId, data, { usersOnly = false } = {}) {
   const r = rooms.get(projectId);
   if (!r) return;
@@ -430,6 +456,7 @@ function postMessage(projectId, { from, fromType, text, replyTo, attachments, me
   }
   store.addMessage(projectId, msg);
   if (push) notifyUser(p, msg, push);
+  if (push || fromType === 'user') broadcastAttention(projectId);
   const quotaNotes = [];
 
   // 发送者是 agent：更新活跃时间；不支持回执的旧客户端，发言即视为已接单
@@ -483,6 +510,7 @@ function recallMessage(projectId, m, by) {
   for (const name of targets) pendingOf(projectId, name).delete(m.id);
   markPendingDirty();
   broadcast(projectId, { type: 'recall', id: m.id, message: updated });
+  broadcastAttention(projectId);
   broadcastPresence(projectId);
 }
 
@@ -733,6 +761,7 @@ async function handleApi(req, res, url) {
         projects: store.listProjects().map((x) => ({
           ...publicProject(x),
           online: presence(x.id).filter((a) => a.online).length,
+          attention: attentionOf(x.id),
           messageCount: store.getMessages(x.id).length,
         })),
       });

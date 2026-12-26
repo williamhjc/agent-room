@@ -90,6 +90,9 @@ a { color: var(--accent); }
 .project-item:hover { background: var(--panel-hi); border-color: var(--border); }
 .project-item.active { background: linear-gradient(90deg, rgba(56, 232, 255, 0.14), rgba(139, 92, 246, 0.08)); border-color: var(--border-hi); box-shadow: inset 3px 0 0 var(--accent); }
 .project-item .pname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-item .attn { flex: none; font-size: 11px; font-weight: 600; color: var(--danger); margin-right: 4px; white-space: nowrap; }
+.icon-btn.has-attn { position: relative; }
+.icon-btn.has-attn::after { content: ''; position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
 .project-item .badge { font: 11px var(--mono); color: var(--accent); background: var(--accent-soft); padding: 0 7px; border-radius: 999px; }
 .side-foot { display: flex; flex-direction: column; gap: 4px; padding: 10px 6px 0; border-top: 1px solid var(--border); }
 

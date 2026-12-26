@@ -82,16 +82,28 @@ async function loadProjects() {
   S.projects = projects;
   renderProjectList();
 }
+/** 项目名后面的红字：群里有 agent 等你确认 / 验收（你在群里回话后消失） */
+function attentionTags(a) {
+  if (!a) return '';
+  const t = [];
+  if (a.ask) t.push(`<span class="attn" title="${a.ask} 条消息需要你确认">待确认${a.ask > 1 ? a.ask : ''}</span>`);
+  if (a.review) t.push(`<span class="attn" title="${a.review} 条消息可以验收了">待验收${a.review > 1 ? a.review : ''}</span>`);
+  return t.join('');
+}
 function renderProjectList() {
   const cur = S.current?.id;
   $('#projectList').innerHTML =
     S.projects
       .map(
         (p) => `<a class="project-item ${p.id === cur ? 'active' : ''}" href="#/p/${p.id}">
-        <span class="pname">${esc(p.name)}</span>
+        <span class="pname">${esc(p.name)}</span>${attentionTags(p.attention)}
         <span class="badge" title="在线 agent / 总数">${p.online}/${p.agents.length}</span></a>`
       )
       .join('') || '<div class="muted small" style="padding:8px 10px">暂无项目</div>';
+  // 手机上项目列表收起来了：菜单按钮上也标个红点；浏览器标签页标题带上待处理的项目数
+  const n = S.projects.filter((p) => p.attention).length;
+  $('#btnMenu')?.classList.toggle('has-attn', n > 0);
+  document.title = n ? `(${n}) Agent Room` : 'Agent Room';
 }
 
 // ---------- 路由 ----------
@@ -253,6 +265,14 @@ function onWs(d) {
       if (i >= 0) S.messages[i] = d.message;
       const old = $('#messages').querySelector(`[data-id="${CSS.escape(d.id)}"]`);
       if (old) old.replaceWith(messageEl(d.message));
+      break;
+    }
+    case 'attention': {
+      const p = S.projects.find((x) => x.id === d.projectId);
+      if (p) {
+        p.attention = d.attention;
+        renderProjectList();
+      }
       break;
     }
     case 'presence':
@@ -1376,7 +1396,8 @@ async function boot() {
   route();
 }
 window.addEventListener('hashchange', route);
-setInterval(() => S.current || loadProjects().catch(() => {}), 15000);
+// 项目列表（在线数、待确认 / 待验收）定时刷新；看着某个项目时别的项目的变化主要靠 WebSocket 的 attention 推送，这里兜底
+setInterval(() => loadProjects().catch(() => {}), 20000);
 // 额度恢复倒计时
 setInterval(() => S.current && S.presence?.some((a) => a.status === 'quota' || a.status === 'working' || a.usage || a.lastActivity || a.bg || a.lastPost) && renderMembers(), 30000);
 boot();

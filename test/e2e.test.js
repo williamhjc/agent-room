@@ -491,6 +491,22 @@ ${qr}`), 0);
   await sleep(300);
   assert.equal(got.length, n0 + 3, '转发的同一个二维码不重复推送');
   assert.match(got.at(-1).body.body, /配色/);
+  // 左侧项目列表：待确认 / 待验收的数量；正在看别的项目的网页也会收到推送；用户在群里回话后清掉
+  const attn = async () => (await api('/api/projects')).projects.find((x) => x.id === project.id).attention;
+  assert.deepEqual({ ...(await attn()), ts: 0 }, { ts: 0, ask: 2, review: 2 });
+  const { project: other } = await newProject([{ name: 'X', type: 'claude' }]);
+  const watcher = await userClient(other.id);
+  const events = [];
+  watcher.ws.on('message', (raw) => {
+    const d = JSON.parse(raw);
+    if (d.type === 'attention' && d.projectId === project.id) events.push(d.attention);
+  });
+  await sleep(200);
+  user.say('收到，验证码先不加，配色用蓝色');
+  await waitFor(() => events.length >= 1);
+  assert.equal(events.at(-1), null);
+  assert.equal(await attn(), null);
+  watcher.ws.close();
   const { normBarkUrl } = await import('../server/store.js');
   assert.equal(normBarkUrl('https://api.day.app/abc/这里改成你自己的推送内容'), 'https://api.day.app/abc');
   user.ws.close();
